@@ -13,6 +13,6 @@
     "ColorNoiseReduction": 0.0
   },
   "feedback_counts": {"keep": 0, "reject": 0, "approved_edits": 0},
-  "preferences": {"white_balance": "as-shot", "look": "natural", "crop": "no automatic crop"},
+  "preferences": {"white_balance": "one per lighting setup (median as-shot)", "look": "natural", "crop": "no automatic crop"},
   "processed_feedback_ids": []
 }

@@ -22,6 +22,9 @@ SCORES_PATH = None
 MODEL_DIR = os.path.join(HERE, "models")
 FACE_MODEL = os.path.join(MODEL_DIR, "face_landmarker.task")
 OCEC_MODEL = os.path.join(MODEL_DIR, "ocec_s.onnx")
+# Saliency model bundled with photo-develop, used to find the subject.
+FOCALNET_MODEL = os.path.join(os.path.dirname(os.path.dirname(HERE)), "photo-develop",
+                              "scripts", "models", "focalnet.onnx")
 
 # Extensions to treat as a photo (JPG preview + ARW raw pair). We analyze the
 # JPG (the file the user will keep) and read EXIF from both.
@@ -58,6 +61,15 @@ SAME_MOMENT_MAX_FRAME_GAP = 30
 # Absolute values in the ANALYSIS_WIDTH space; tuned on the batch.
 SHARP_REJECT = 6.0      # below this = very likely out of focus / motion blur
 SHARP_KEEP = 8.5        # above this = comfortably sharp
+
+# --- Subject focus (fine/coarse detail inside the salient region) ----------
+# A frame whose subject is below SUBJECT_SOFT_RATIO x the session median is
+# "soft": it loses the group lead to a sharp frame of the same moment, or
+# leaves the delivery when the whole moment is soft. Tuned on a stage session
+# where missed focus measured 0.23-0.30 against a median of 0.44.
+SUBJECT_SOFT_RATIO = 0.78
+SUBJECT_SOFT_FALLBACK = 0.30     # absolute limit for very small batches
+SUBJECT_SOFT_PENALTY = 15.0      # score points taken off when choosing leaders
 
 # --- Motion-blur directional detection --------------------------------------
 # motion_ratio = min(std(gx), std(gy)) / max(std(gx), std(gy)) in [0,1].

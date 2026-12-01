@@ -3,14 +3,22 @@
 ## 1. Where it sits
 
 ```
-photo-cull  ──►  photo-compose  ──►  photo-develop  ──►  photo-export
- (keep/reject)    (orientation,        (tone, colour)      (render + copy
-                   straighten,                              to Export)
-                   crop, aspect)
+cull → develop → compose → render → export
 ```
 
-photo-compose needs only `scores.json` from cull, and produces XMP that
-photo-develop/photo-render understand.
+`photo-export` runs the full sequence. Standalone `compose` needs only
+`scores.json` from culling. Pass `--merged-develop` to combine its geometry
+with existing tone and colour adjustments.
+
+## Levelling and aspect ratio in automatic mode
+
+A tilt that the reference lines agree on is always levelled, whatever the composition score says. The horizon or stage edge must be at least 0.85 confident, and the verticals, if they are confident too, must agree within 1.5°. The chosen framing is rotated and kept inside the black-free region (`levelled`, `level_tilt_deg` in the manifest). A crop that trims a graphic at the top edge keeps the frame's aspect ratio. If keeping that ratio would cut a protected subject, the crop is dropped and the original framing is kept.
+
+## Stage framing in automatic mode
+
+For stage and event shots, automatic mode also proposes a `stage_frame` crop, as an event photographer would. The people on stage come from the shared saliency model (`focalnet.onnx`), the face boxes and tall figures that stand out from a plain stage wall. The crop ends above the audience, a dark band of heads rising from the bottom edge, and below the LED screen when there is room. It keeps the frame's aspect ratio, or 16:9 for a landscape frame whose people are too spread out. There is no crop when no audience band is found, when the dark area is the subject (a hall full of people), or when the crop would cut a protected face. Faint salient regions that stand at the same height as the other heads count as people too, so a person the model is unsure about is never cut. When levelling would shrink the stage crop into a person at the edge, the original framing is levelled instead. See `scripts/photo_compose/framing.py`.
+
+Portrait RAW files arrive upright from LibRaw, so the analysis no longer rotates them a second time (`orientation.load_oriented`).
 
 ## 2. Manual flow
 
@@ -19,9 +27,9 @@ $S   = "C:\Photos\Example Session"
 $PC  = "$env:USERPROFILE\.config\opencode\skills\photo-compose\scripts\run_pipeline.py"
 $py  = "python"
 
-# cull (skip if pre-cull-report exists)
+# cull (reuse the report only if it is from the same session)
 & $py "$env:USERPROFILE\.config\opencode\skills\photo-cull\scripts\run_pipeline.py" `
-  --source $S --output "$S\pre-cull-report" --no-faces
+  --source $S --output "$S\pre-cull-report" --recursive
 
 # compose
 & $py $PC compose --source $S --cull "$S\pre-cull-report" --output "$S\photo-compose" `
@@ -92,11 +100,15 @@ computed.
 Merged XMP keeps every tonal field verbatim and only replaces the geometry
 keys (`HasCrop`, `Crop*`, `CropAngle`, `Orientation`).
 
-## 6. One-shot chain
+## 6. Full delivery with custom composition options
+
+Use the `photo-export` default command for a normal end-to-end run. Use the
+composition wrapper below when the request needs options such as
+`--preserve-tilt` or custom aspect ratios.
 
 ```powershell
-& $py $PC pipeline --source $S --work "$S\..\session-work" --sample 5 `
-  --min-improvement 0.01 --workers 4
+& $py $PC pipeline --source $S --work "$S\..\session-work" `
+  --preserve-tilt --recursive
 ```
 
 Stages run as sibling CLIs; `pipeline-summary.json` records each command, exit

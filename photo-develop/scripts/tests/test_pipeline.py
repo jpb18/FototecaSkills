@@ -20,7 +20,7 @@ import cv2
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from pipeline import analyze, renderer, scene, style, tone  # noqa: E402
+from pipeline import analyze, renderer, scene, session, style, tone  # noqa: E402
 from pipeline.raw import clean_chroma  # noqa: E402
 import run_pipeline  # noqa: E402
 
@@ -167,6 +167,66 @@ class SceneTests(unittest.TestCase):
         group_mid = group["ToneCurvePV2012"][128][1]
         self.assertNotAlmostEqual(merged["ToneCurvePV2012"][128][1], group_mid, places=2)
         self.assertNotAlmostEqual(merged["ToneCurvePV2012"][128][1], own_mid, places=2)
+
+
+def _shot(stem, clock, shutter="1/100", f="8", iso="640", exposure=0.0):
+    row = {"exif": {"EXIF DateTimeOriginal": f"2026:01:10 {clock}", "EXIF ExposureTime": shutter,
+                    "EXIF FNumber": f, "EXIF ISOSpeedRatings": iso}}
+    return {"stem": stem, "row": row, "plan": {"Exposure2012": exposure}}
+
+
+class SessionTests(unittest.TestCase):
+    def test_scenes_split_on_pause_and_on_a_different_exposure(self):
+        items = [_shot("a", "10:00:00"), _shot("b", "10:03:00", shutter="1/125"),
+                 _shot("c", "10:04:00", f="22"),            # 3 stops less light: other setup
+                 _shot("d", "10:30:00")]                     # after a 26 min pause
+        scenes = [[i["stem"] for i in members] for members in session.build_scenes(items)]
+        self.assertIn(["a", "b"], scenes)
+        self.assertIn(["c"], scenes)
+        self.assertIn(["d"], scenes)
+
+    def test_scene_white_balance_is_one_absolute_value(self):
+        wb = session.scene_white_balance([{"Temperature": 3285, "Tint": 21},
+                                          {"Temperature": 4246, "Tint": 15},
+                                          {"Temperature": 4300, "Tint": 12}, None])
+        self.assertEqual(wb, {"Temperature": 4250, "Tint": 15})
+        self.assertIsNone(session.scene_white_balance([None]))
+
+    def test_exposure_sync_equalizes_the_lit_subject(self):
+        items = [_shot("a", "10:00:00", exposure=0.1), _shot("b", "10:00:05", exposure=0.6),
+                 _shot("c", "10:00:09", exposure=0.3)]
+        for item, key in zip(items, (0.40, 0.20, 0.40)):   # b: wide frame rendered a stop darker
+            item["rationale"] = {"key_luminance": key}
+        synced = session.sync_exposure(items)
+        self.assertEqual(synced["a"], 0.1)
+        self.assertAlmostEqual(synced["b"], 1.6, places=2)
+
+    def test_exposure_floor_lifts_a_dark_setup(self):
+        items = [_shot("a", "10:00:00", exposure=0.0), _shot("b", "10:00:05", exposure=0.0)]
+        for item in items:
+            item["rationale"] = {"key_luminance": 0.1}
+        synced = session.sync_exposure(items, floor=0.2)
+        self.assertEqual((synced["a"], synced["b"]), (1.0, 1.0))
+
+    def test_tonal_recovery_opens_dark_areas_and_holds_highlights(self):
+        img = np.full((100, 100, 3), 0.5, np.float32)
+        self.assertEqual(run_pipeline.tonal_recovery(img)["Shadows2012"], 0)
+        img[:40] = 0.02      # dark audience
+        img[:5, :20] = 1.0   # blown screen corner
+        rec = run_pipeline.tonal_recovery(img)
+        self.assertGreater(rec["Shadows2012"], 0)
+        self.assertLess(rec["Highlights2012"], 0)
+
+    def test_trim_needs_an_absolute_base(self):
+        trim = {"Temperature": -80, "Tint": 2, "reason": "neutral patch"}
+        as_shot = run_pipeline.resolve_white_balance(trim, None)
+        self.assertEqual((as_shot["mode"], as_shot["Temperature"]), ("as-shot", 0))
+        scene_wb = run_pipeline.resolve_white_balance(trim, {"Temperature": 4250, "Tint": 15})
+        self.assertEqual((scene_wb["Temperature"], scene_wb["Tint"]), (4170, 17))
+        attrs = renderer.identity_attributes(scene_wb)
+        self.assertEqual((attrs["WhiteBalance"], attrs["Temperature"], attrs["Tint"]),
+                         ("Custom", 4170, 17))
+        self.assertEqual(renderer.identity_attributes(None)["WhiteBalance"], "As Shot")
 
 
 class StyleTests(unittest.TestCase):

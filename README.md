@@ -8,7 +8,7 @@ python photo-export/scripts/run_pipeline.py --source "C:\path\to\session" --recu
 
 The pipeline handles JPEG and Sony ARW, with or without a matching camera JPEG. It keeps the original framing for uncertain crops and copies only successful renders from the current run. Use a new `--export-dir` to deliver a revised set alongside previous deliveries.
 
-Automatic editing compares close frames even when the light changes, uses better-lit comparable frames to guide tonal corrections, and reduces colour noise before export. Composition can trim a clearly defined graphic at the top edge when the subjects have room, with a conservative fallback to the original framing.
+Automatic editing syncs each lighting setup the way a photographer would (one white balance and one brightness per light), compares close frames even when the light changes, uses better-lit comparable frames to guide tonal corrections, and reduces colour noise before export. Composition can trim a clearly defined graphic at the top edge when the subjects have room, with a conservative fallback to the original framing.
 
 | # | Skill | What it does |
 |---|-------|--------------|
@@ -18,7 +18,7 @@ Automatic editing compares close frames even when the light changes, uses better
 | 4 | [`photo-render`](photo-render/SKILL.md) | Deterministic renderer: applies the edits already present in matching `*.xmp` sidecars to the RAW (or supported image) and writes finished sRGB JPEG/TIFF/PNG. Reports applied vs unsupported fields honestly. |
 | 5 | [`photo-export`](photo-export/SKILL.md) | Runs the four processing stages and copies finished sRGB images into `<source>/Export`. Collision-safe names, stable order and an `export-summary.json` manifest. |
 
-Usage instructions, flags and guarantees live in each skill's `SKILL.md` and `references/`.
+Start with [photo-export](photo-export/SKILL.md) for a complete session. Open an individual skill only when the task stops at that stage. Each `SKILL.md` has the default command and the files that confirm completion. Optional modes and troubleshooting are linked from the relevant skill.
 
 ## Install
 
@@ -34,7 +34,7 @@ Copy-Item -Recurse photo-* "$env:USERPROFILE\.config\opencode\skills\"
 cp -r photo-* ~/.config/opencode/skills/
 ```
 
-The `SKILL.md` examples assume that location (`$env:USERPROFILE\.config\opencode\skills\photo-*`). Adjust the paths if you install them elsewhere.
+Set `$SkillDir` in the PowerShell examples to the folder containing the selected `SKILL.md`. This works from either the checkout or an installed copy.
 
 ## Requirements
 
@@ -66,7 +66,7 @@ python -m unittest discover -s photo-render\scripts\tests -v
 python -m unittest discover -s photo-export\tests -v
 ```
 
-`photo-export\tests\test_e2e_real.py` exercises the checkout with a real Sony RAW. Set `FOTOTECA_TEST_ARW` to a sample path if the local fixture is unavailable.
+`photo-export\tests\test_e2e_real.py` uses a local Sony RAW when `FOTOTECA_TEST_ARW` points to a sample outside the repository. See [the privacy rules](AGENTS.md) before adding test data or evidence.
 
 ## Licence and credits
 

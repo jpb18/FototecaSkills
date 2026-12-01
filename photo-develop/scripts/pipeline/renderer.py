@@ -97,17 +97,14 @@ def _xmp_bytes(attributes: Dict[str, Any], curve_points=None) -> bytes:
             f"{curve}</rdf:Description></rdf:RDF></x:xmpmeta>").encode("utf-8")
 
 
-def identity_attributes(wb_trim: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def identity_attributes(wb: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Neutral sidecar; ``wb`` is an absolute Custom white balance (Kelvin + Tint)."""
     attrs = dict(IDENTITY_ATTRIBUTES)
-    trim = wb_trim or {}
-    temp = int(trim.get("Temperature") or 0)
-    tint = int(trim.get("Tint") or 0)
-    if temp:
+    temp = int((wb or {}).get("Temperature") or 0)
+    if temp > 0:
         attrs["WhiteBalance"] = "Custom"
         attrs["Temperature"] = temp
-    if tint:
-        attrs["WhiteBalance"] = "Custom"
-        attrs["Tint"] = tint
+        attrs["Tint"] = int((wb or {}).get("Tint") or 0)
     return attrs
 
 

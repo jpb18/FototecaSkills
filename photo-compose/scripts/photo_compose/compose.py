@@ -15,6 +15,7 @@ from PIL import Image
 
 from . import focal as F
 from . import distractions
+from . import framing
 from . import geometry as G
 from . import horizon as H
 from . import orientation as O
@@ -185,6 +186,17 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
         guard.extend(tuple(f["box"]) for f in (cull_record.get("face") or {}).get("faces", [])
                      if f.get("box") and f["area"] >= 0.0007 and f["box"][1] >= 0.19)
         edge = distractions.edge_crop(rgb, guard)
+        importance = siblings.subject_importance(rgb)
+        if importance is not None:
+            stage = framing.stage_framing(rgb, importance, guard, screen_bottom=edge[1] if edge else None)
+            if stage:
+                stage_crop, stage_people = stage
+                cands.append(P.Candidate(id="stage_frame", angle_deg=0, crop=stage_crop, aspect="free",
+                                         kind="crop", notes=["frame the people on stage, without the "
+                                                             "audience below and the screen above"]))
+                edge = None              # the stage crop already leaves the screen out
+        if edge:
+            edge = keep_frame_aspect(edge, guard)
         if edge and G.crop_area_fraction(edge) >= max(min_keep, min_crop_area):
             cands.append(P.Candidate(id="clean_edges", angle_deg=0, crop=edge, aspect="free",
                                      kind="crop", notes=["trim a strong graphic edge above the scene"]))
@@ -198,8 +210,34 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
     for candidate in cands:
         if candidate.id == "clean_edges" and min(candidate.output_resolution) >= min_output_dim:
             candidate.score.total = min(1.0, candidate.score.total + 0.14)
+        if candidate.id == "stage_frame" and min(candidate.output_resolution) >= min_output_dim:
+            candidate.score.total = min(1.0, candidate.score.total + 0.22)
     best, improvement = P.select_best(cands, min_improvement=min_improvement)
     original = next(c for c in cands if c.id == "original")
+
+    # A photographer always levels a confidently measured tilt (stage edge,
+    # horizon, verticals), whatever the composition score says. Keep the chosen
+    # framing and add the rotation, inside the black-free region.
+    level_tilt = None if preserve_tilt_eff else confident_tilt(geo_refs, LEVEL_MIN_DEG, max_angle_deg)
+    levelled = False
+    if level_tilt is not None and abs(best.angle_deg) < LEVEL_MIN_DEG:
+        candidate = levelled_candidate(best, level_tilt, W, Hh)
+        if best.id == "stage_frame" and not _keeps_box(candidate, stage_people, W, Hh):
+            # levelling shrinks the crop: never at the cost of a person on the edge
+            candidate = levelled_candidate(original, level_tilt, W, Hh)
+        candidate = P.evaluate_candidates(
+            oriented, [candidate], focal, width=W, height=Hh, orientation=orientation,
+            min_output_px=min_output_px, preserve_symmetry=bool(semantic.get("symmetry")),
+            intentional_tilt=preserve_tilt_eff, min_crop_area=min_crop_area,
+            min_output_dim=min_output_dim, analysis_max_dim=analysis_max_dim)[0]
+        if candidate.crop_area_fraction >= min_crop_area:
+            for c in cands:
+                c.selected = False
+            candidate.selected = True
+            cands.append(candidate)
+            base_total = original.score.total if original.score else 0.0
+            improvement = round((candidate.score.total if candidate.score else base_total) - base_total, 4)
+            best, levelled = candidate, True
 
     geom = G.manifest_geometry(orig_w, orig_h, orientation, best.angle_deg, best.crop)
     before_score = original.score.total if original.score else 0.0
@@ -209,14 +247,20 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
     partial = _partial_cropped(focal, best.crop)
     tilt_uncertain = horizon_tilt is not None and 0.4 <= abs(horizon_tilt) < min_angle_deg
     confidence = _confidence(geo_refs, sal, focal, improvement, semantic, best)
-    if best.id == "clean_edges":
+    if best.id in ("clean_edges", "stage_frame"):
+        confidence = max(0.7, confidence)
+    # a candidate that already rotates by the confident tilt is a levelling too
+    if level_tilt is not None and abs(best.angle_deg - G.horizon_tilt_to_angle(level_tilt)) < 0.3:
+        levelled = True
+    if levelled:
         confidence = max(0.7, confidence)
     needs_review = bool(
         semantic.get("needs_manual_review")
         or confidence < 0.45
         or partial
         or tilt_uncertain
-        or (best.id != "original" and improvement < 2 * min_improvement)
+        or (best.id not in ("original", "stage_frame") and not levelled
+            and improvement < 2 * min_improvement)
         or min(geom["output_resolution"].values()) < min_output_dim
     )
     rationale = _rationale(best, improvement, horizon_tilt, sal, focal, partial, semantic)
@@ -283,6 +327,8 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
         "rationale": rationale,
         "alternatives": [c.to_dict(orig_w, orig_h, orientation) for c in cands],
         "selected_candidate": best.id,
+        "levelled": levelled,
+        "level_tilt_deg": level_tilt,
         "changed": best.id != "original",
         "black_rotation_fill": round(float(black_fill), 4),
         "needs_manual_review": needs_review,
@@ -299,6 +345,100 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
         "original_size": original_size, "oriented_size": (W, Hh),
         "horizon_tilt": horizon_tilt, "geo_refs": geo_refs,
     }
+
+
+# Smallest tilt worth correcting, and how sure the line detector must be.
+LEVEL_MIN_DEG = 0.5
+LEVEL_HORIZON_CONFIDENCE = 0.85
+LEVEL_VERTICAL_CONFIDENCE = 0.85
+# Horizon and verticals disagreeing by more than this means perspective, not tilt.
+LEVEL_MAX_DISAGREEMENT_DEG = 1.5
+
+
+def confident_tilt(geo, min_deg: float = LEVEL_MIN_DEG, max_deg: float = 12.0) -> Optional[float]:
+    """Tilt (horizon convention) that the reference lines agree on, else None."""
+    hz, hc = geo.horizon_tilt_deg, float(geo.horizon_confidence or 0.0)
+    vt, vc = geo.vertical_tilt_deg, float(geo.vertical_confidence or 0.0)
+    h_ok = hz is not None and hc >= LEVEL_HORIZON_CONFIDENCE and geo.n_horizontal
+    v_ok = vt is not None and vc >= LEVEL_VERTICAL_CONFIDENCE and geo.n_vertical
+    tilt = None
+    if h_ok and v_ok and abs(hz - vt) > LEVEL_MAX_DISAGREEMENT_DEG:
+        return None
+    if h_ok:
+        tilt = float(hz)
+    elif v_ok:
+        tilt = float(vt)
+    if tilt is None or not (min_deg <= abs(tilt) <= max_deg):
+        return None
+    return round(tilt, 4)
+
+
+def keep_frame_aspect(crop: G.Crop, guard: Sequence = ()) -> Optional[G.Crop]:
+    """Shrink a crop to the frame's own aspect ratio; None if a guarded box would be cut."""
+    l, t, r, b = crop
+    w, h = r - l, b - t
+    if w <= 0 or h <= 0:
+        return None
+    if abs(w - h) < 1e-4:
+        return G.clamp_crop(crop)
+    boxes = [tuple(float(v) for v in box) for box in guard]
+    if w > h:            # too wide: narrow around the guarded subjects
+        if boxes:
+            centre = (min(bx[0] for bx in boxes) + max(bx[2] for bx in boxes)) / 2.0
+        else:
+            centre = (l + r) / 2.0
+        nl = min(max(l, centre - h / 2.0), r - h)
+        out = (nl, t, nl + h, b)
+    else:                # too tall: keep the top edge, trim the bottom
+        out = (l, t, r, t + w)
+    if any(bx[0] < out[0] - 1e-6 or bx[2] > out[2] + 1e-6 or bx[1] < out[1] - 1e-6
+           or bx[3] > out[3] + 1e-6 for bx in boxes):
+        return None
+    return G.clamp_crop(out)
+
+
+def _keeps_box(candidate, box, width: int, height: int) -> bool:
+    """Whether a (rotated) candidate crop still contains ``box`` of the unrotated frame."""
+    sw, sh = G.straightened_size(width, height, candidate.angle_deg)
+    ox, oy = (sw - width) / 2.0, (sh - height) / 2.0
+    l, t, r, b = candidate.crop
+    bl, bt, br, bb = ((box[0] * width + ox) / sw, (box[1] * height + oy) / sh,
+                      (box[2] * width + ox) / sw, (box[3] * height + oy) / sh)
+    tol = 0.005
+    return l <= bl + tol and r >= br - tol and t <= bt + tol and b >= bb - tol
+
+
+def levelled_candidate(best, tilt: float, width: int, height: int):
+    """``best``'s framing, rotated level and kept inside the black-free region."""
+    angle = G.horizon_tilt_to_angle(tilt)
+    sw, sh = G.straightened_size(width, height, angle)
+    bounds = G.safe_rect_normalized(width, height, angle)
+    l, t, r, b = best.crop
+    ox, oy = (sw - width) / 2.0, (sh - height) / 2.0
+    mapped = ((l * width + ox) / sw, (t * height + oy) / sh,
+              (r * width + ox) / sw, (b * height + oy) / sh)
+    crop = G.fit_crop_inside(mapped, bounds)
+    # keep the frame's aspect ratio after clipping
+    cw, ch = (crop[2] - crop[0]) * sw, (crop[3] - crop[1]) * sh
+    # the frame's own ratio, unless the photographer asked for a named aspect
+    lw, lt, lr, lb = best.crop
+    target = (width / max(1.0, height) if best.aspect in ("keep", None, "free")
+              else (lr - lw) * width / max(1e-9, (lb - lt) * height))
+    if cw / max(1.0, ch) > target * 1.005:
+        new_w = ch * target / sw
+        cx = (crop[0] + crop[2]) / 2.0
+        crop = (cx - new_w / 2.0, crop[1], cx + new_w / 2.0, crop[3])
+    elif cw / max(1.0, ch) < target / 1.005:
+        new_h = cw / target / sh
+        cy = (crop[1] + crop[3]) / 2.0
+        if best.id == "clean_edges":     # the top edge was trimmed on purpose
+            crop = (crop[0], crop[1], crop[2], crop[1] + new_h)
+        else:
+            crop = (crop[0], cy - new_h / 2.0, crop[2], cy + new_h / 2.0)
+    crop = G.clamp_crop(crop)
+    return P.Candidate(id=f"{best.id}_level" if best.id != "original" else "level",
+                       angle_deg=angle, crop=crop, aspect="keep", kind="straighten+crop",
+                       notes=[f"level measured tilt {tilt:+.2f}° (reference lines agree)"])
 
 
 def _confidence(geo, sal, focal, improvement, semantic, best) -> float:
