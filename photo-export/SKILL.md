@@ -2,7 +2,7 @@
 name: photo-export
 description: >
   Local CPU-only deterministic NON-DESTRUCTIVE photo export. Chains sibling
-  skills photo-cull -> photo-develop -> photo-render (their exact documented
+  skills photo-cull -> photo-develop -> photo-compose -> photo-render (their exact documented
   CLIs; no reimplementation; no invented flags), then COPIES finished sRGB
   rendered images into <source>/Export. Source/session folder read-only;
   originals never modified; no source/XMP writes; no adjacent sidecar writes;
@@ -18,7 +18,7 @@ description: >
   (don't overwrite unless --overwrite-export; name-2.ext), stable order,
   deterministic unique names, optional Export/export-summary.json manifest.
   Windows/PowerShell; quote paths; bounded scans. Third+ stage packaging on top
-  of photo-cull + photo-develop + photo-render.
+  of photo-cull + photo-develop + photo-compose + photo-render.
 ---
 
 # photo-export — local deterministic non-destructive export packaging
@@ -34,6 +34,7 @@ sources; it never mutates source files or source `*.xmp`.
 
 - **photo-cull** `C:\...\skills\photo-cull\scripts\run_pipeline.py`
 - **photo-develop** `C:\...\skills\photo-develop\scripts\run_pipeline.py`
+- **photo-compose** (automatic geometry and merge)
 - **photo-render** `C:\...\skills\photo-render\scripts\run_pipeline.py`
 
 (Resolved as siblings of this skill directory; `OPENCODE_SKILLS_DIR` env can
@@ -49,7 +50,7 @@ models; photo-develop needs `rawpy` + `Pillow`; photo-render needs `numpy` +
 
 ```powershell
 python "$env:USERPROFILE\.config\opencode\skills\photo-export\scripts\run_pipeline.py" `
-  --source "C:\path\to\session"
+  --source "C:\path\to\session" --recursive
 ```
 
 Windows/PowerShell; **quote paths**. `--source` = session folder, read-only.
@@ -59,11 +60,11 @@ Bounded scans (siblings). CPU-only (`CUDA_VISIBLE_DEVICES=-1`, etc.).
 
 1. **photo-cull**
    `python <photo-cull>\scripts\run_pipeline.py --source <SOURCE> --output <WORK>\pre-cull-report [--no-faces]`
-   Only `--source/--output/[--no-faces]`. Produces `<WORK>\pre-cull-report\scores.json`
-   + `metadata.json` + `thumbs`. **Keepers = `is_keeper==true`.** Conservative
-   keep; no deletion; originals read-only; output redirected into `<WORK>`
-   (never parent). **No keepers => clear error.** Malformed `scores.json` =>
-   clear error. NOTE: photo-cull scans only top-level `.jpg` (non-recursive).
+   Accepts JPEG and Sony ARW, preferring the JPEG proxy for pairs. With
+   `--recursive`, includes source subfolders and excludes the delivery folder.
+   Writes `scores.json`, `metadata.json` and thumbnails. Only eligible group
+   leaders (`KEEP` or `REVIEW`) proceed. No captures or eligible leaders produce
+   a nonzero exit.
 2. **photo-develop**
    `python <photo-develop>\scripts\run_pipeline.py --source <SOURCE> --cull <WORK>\pre-cull-report --output <WORK>\photo-ai [--sample N] [--no-previews] --profile <read-only-neutral> [--lightcraft-cli PATH]`
    CPU; non-destructive; reuses `scores.json`. Produces `<WORK>\photo-ai` +
@@ -76,17 +77,17 @@ Bounded scans (siblings). CPU-only (`CUDA_VISIBLE_DEVICES=-1`, etc.).
    Never writes source XMP. **Style read-only / no style written:** a shipped
    all-zero `assets\neutral-profile.json` is passed as photo-develop's
    documented `--profile`; this **prevents photo-develop from auto-creating**
-   `~/.config/opencode/photo-develop/style-profile.json`; nothing is learned or
-   written. NOT `photo-style-edit`. NOTE: photo-develop only emits XMP for
-   keepers with a matching `.ARW`; per-image errors are surfaced, not silently
-   dropped (no silent unsupported drop).
-3. **photo-render**
-   `python <photo-render>\scripts\run_pipeline.py --source <SOURCE> --cull <WORK>\pre-cull-report --xmp <WORK>\photo-ai\xmp --output <WORK>\photo-render [--sample N] [--format jpeg|tiff|png] [--jpeg-quality 92] [--max-long-edge N] [--recursive] [--keep-pairs] [--emit-xmp] [--require-xmp] [--renderer auto|builtin|lightcraft] [--lightcraft-cli PATH]`
-   `--require-xmp` is always added unless `--allow-missing-xmp` is given: a frame
-   without a sidecar was deliberately not selected for development, so it is
-   reported as `skipped` instead of being exported with default settings.
-   Applies **ONLY already-present XMP**; **prefers `<WORK>\photo-ai\xmp`**
-   (photo-develop output); source read-only; no source-XMP overwrite; **sRGB**
+   `~/.config/opencode/photo-develop/style-profile.json`. Standalone JPEGs
+   receive a neutral sidecar. A failed develop stage stops automatic delivery.
+3. **photo-compose**
+   Runs `compose --automatic --merged-develop <WORK>/photo-ai/xmp`. Applies
+   confident geometry and keeps the original framing for uncertain proposals.
+   The merged XMP go to `<WORK>/photo-compose/xmp-merged`. An explicit
+   `--xmp`, `--no-develop`, `--no-render` or `--no-compose` bypasses this stage.
+4. **photo-render**
+   Renders with the merged XMP by default and writes a per-image result to
+   `summary.json`. `--require-xmp` is used unless `--allow-missing-xmp` is set.
+   Applies **ONLY already-present XMP**; **uses the pipeline's merged XMP directory by default**; source read-only; no source-XMP overwrite; **sRGB**
    (only); **JPEG q92**; **full resolution** unless `--max-long-edge`; output
    `<WORK>\photo-render\rendered\*` + `summary.json` + `report.html`
    (+`rendered-xmp\*.xmp` iff `--emit-xmp`; verbatim copies; never overwrite
@@ -119,7 +120,9 @@ Bounded scans (siblings). CPU-only (`CUDA_VISIBLE_DEVICES=-1`, etc.).
   **render-summary** (`summary.json`, copied) + optional **report**
   (`report.html`, copied) + optional **`Export\export-summary.json` manifest**
   + optional **emitted XMP** (`<WORK>\photo-render\rendered-xmp\*.xmp`, only
-  with `--emit-xmp`, verbatim; never overwrites source XMP). Nothing else.
+  with `--emit-xmp`, verbatim; never overwrites source XMP). Only artifacts
+  recorded as successful in the render manifest are copied. For a revised
+  delivery in a clean destination, use a new `--export-dir`.
 - **Stable order** (sorted case-insensitive then name). **Deterministic unique
   names.** **Don't overwrite** existing `Export` files unless
   `--overwrite-export`. **collision -> `name-2.ext`** (then `name-3.ext`, …;
@@ -184,21 +187,12 @@ not GPU. Underlying model/provider internals are private.
 
 ## Remaining limits
 
-- Inherits siblings' limits verbatim (see photo-cull / photo-develop /
-  photo-render SKILL.md): photo-cull scans only top-level `.jpg`, non-recursive,
-  conservative; photo-develop needs matching `.ARW` per keeper to emit XMP
-  (otherwise rendered unedited + reported; per-image errors surfaced), reads an
-  existing profile read-only but applies photo-develop's own conservative
-  suggestions; photo-render builtin renderer is a documented approximation (not
-  Adobe-exact), `crs:CameraProfile`/HSL/split-toning/lens/local-adjust/noise+
-  sharpen (builtin)/named-curve-without-points/EXIF-only/`AlreadyApplied`
-  re-derivation etc. unsupported & reported, sRGB-in→sRGB-out, crop/WB/contrast
-  approximations, LightCraft (if used) not Adobe, output determinism depends on
-  installed `rawpy`/`Pillow`/`numpy`, RAW decode depends on LibRaw version.
+- RAW intake supports Sony ARW. The built-in renderer reports unsupported
+  controls such as camera profiles, local masks and sharpening/noise reduction.
+  Compare a sample in your editor if you also consume the XMP there.
 - Photo-export itself adds no pixels; final quality == photo-render output.
 - `<parent>\Export` re-run: collision `name-2.ext` unless `--overwrite-export`.
-- On `--recursive` re-runs, photo-render itself scans `<source>`; exclude
-  `Export` outputs manually if re-rendering an already-exported source.
+- Recursive triage excludes `Export` and the configured destination.
 - `no-op if already inside Export` interpretation (see Export rule) is applied
   conservatively; `--export-dir` into source root is honored but source
   originals are still never overwritten.

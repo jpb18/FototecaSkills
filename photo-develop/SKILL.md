@@ -9,8 +9,10 @@ description: >
 # Photo develop — local, incremental session pipeline
 
 This skill never edits source photographs. It reads the pre-cull report, Sony
-ARW and matching camera JPEGs; outputs are written to a separate `photo-ai`
-folder by default. No GPU, no network, no runtime model inference.
+ARW with or without matching camera JPEGs, and standalone JPEGs. Standalone
+JPEGs get a neutral sidecar that preserves the camera's tone and colour.
+Outputs are written to a separate `photo-ai` folder by default. No GPU, no
+network, no runtime model inference.
 
 ## What changed, and why
 
@@ -40,6 +42,12 @@ tone curve:
    it against the target, and correct the one systematic drift (chroma) by
    re-rendering once. What is reviewed is what the export will produce.
 
+When culling finds a better-lit comparable frame, develop lifts the shadows
+and midtones towards that reference while protecting the whites. The report
+records the source of the adjustment. For noisy RAWs, develop also records a
+separate Fototeca chroma cleanup amount that increases with ISO and tonal lift.
+Standalone JPEGs retain their neutral settings.
+
 ## Run
 
 ```powershell
@@ -63,7 +71,7 @@ Flags that matter:
 | `--no-refine` | skip the correction pass that re-renders when the measured preview drifts in chroma |
 | `--no-scene-grouping` | keep every frame fully individual (no group blend) |
 | `--wb-trim` | allow a small Temperature/Tint trim from confident neutral patches (off: warm light is usually intentional) |
-| `--sample N` | process only the first N ranked keepers |
+| `--sample N` | process only the first N eligible keepers in cull order |
 | `--no-previews` | sidecars + report only |
 | `--force` | regenerate pipeline-owned outputs (never touches originals) |
 | `--profile PATH` | session-specific style profile |

@@ -35,23 +35,22 @@ estado dos olhos não pode ser determinado com confiança, a foto é marcada com
 ## Fluxo
 
 ### 1. Localizar a pasta de fotos
-- O usuário indica o caminho; se não indicar, pede. Verificar que a pasta
-  contém arquivos `.jpg`/`.JPG` (arquivos `.arw` podem estar presentes e são
-  usados como fonte secundária de EXIF; não são obrigatórios).
+- A pasta pode conter `.jpg`, `.jpeg`, Sony `.arw` ou pares RAW + JPEG.
+  Use `--recursive` para incluir subpastas. Uma pasta sem capturas suportadas
+  devolve um erro.
 - Dizer quantas fotos foram encontradas.
 
 ### 2. Instalar as dependências
-O pipeline usa `opencv-python`, `numpy`, `mediapipe`, `exifread` e
+O pipeline usa `opencv-python`, `numpy`, `rawpy`, `mediapipe`, `exifread` e
 `onnxruntime` (para o classificador OCEC de olhos). Verificar e instalar só o
 que falta:
 
 ```powershell
-python -c "import cv2, numpy, mediapipe, exifread, onnxruntime" 2>&1
-pip install opencv-python numpy mediapipe exifread onnxruntime   # só os que falharem
+python -c "import cv2, numpy, rawpy, mediapipe, exifread, onnxruntime" 2>&1
+pip install opencv-python numpy rawpy mediapipe exifread onnxruntime
 ```
 
-> `mediapipe` tem download pesado (~70 MB). Se o usuário não precisa da
-> análise de olhos/rostos, use `--no-faces` e pule a instalação se já faltar só ela.
+> `--no-faces` dispensa o carregamento dos modelos de olhos e rostos.
 > Sem `onnxruntime`, o OCEC é desativado automaticamente e a análise de olhos
 > usa só o EAR (geométrico) — ainda funcional.
 
@@ -67,6 +66,8 @@ python <skill-dir>\scripts\run_pipeline.py --source "<pasta-de-fotos>"
   - `--no-faces` — pula a detecção de rostos/olhos (mais rápido; o modelo
     do FaceLandmarker não é carregado).
   - `--output <dir>` — diretório de saída (default: `<pasta-de-fotos>/out`).
+  - `--recursive` — inclui subpastas e ignora as pastas de saída conhecidas.
+  - `--exclude-dir <dir>` — exclui uma pasta de saída personalizada durante a pesquisa recursiva.
 - Os modelos estão embutidos em `scripts/models/` (`face_landmarker.task` e
   `ocec_s.onnx`); **não** tentar download de modelos.
 - Uma execução de ~300 fotos leva ~2-3 minutos (face detection incluído).
@@ -154,6 +155,15 @@ individuais (tamanho 1).
 
 ## Classificação
 
+- Na seleção automática, a triagem compara a estrutura de fotografias próximas
+  no tempo. Pode escolher a alternativa mais nítida e melhor iluminada mesmo
+  quando os hashes divergiram com a exposição. O relatório identifica a
+  alternativa escolhida.
+- Para uma fotografia mais escura com uma referência suficientemente
+  semelhante, `exposure_anchor` regista a referência, a região medida e o
+  limite de correção. Rostos distantes podem servir para medir luz sem
+  influenciar a decisão sobre olhos fechados.
+
 - **REJEITAR** — evidência clara de defeito (muita baixa nitidez + motion blur,
   >12% clip nos highlights, >15% clip nas sombras, banding extremo, olhos
   fechados com confiança).
@@ -180,8 +190,9 @@ fotos de evento (indoor, LED) e são conservadores.
   ou 3/4 frequentemente não são detectados → a regra dos olhos fechados pode
   não disparar nesses ângulos.
 - Banding é uma heurística espectral; apenas casos extremos são flaggados.
-- O pipeline analisa os JPGs; os ARW servem só como fonte secundária de EXIF
-  (parsing best-effort).
+- Para pares, as métricas usam o JPEG e os EXIF são complementados pelo ARW.
+  Para ARW isolado, as métricas usam a pré-visualização embutida ou uma
+  descodificação local. O relatório guarda a origem e o identificador por captura.
 - Não há classificação por composição, foco criativo ou "conteúdo" — só
   defeitos técnicos.
 

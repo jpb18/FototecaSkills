@@ -1,6 +1,14 @@
 # Fototeca Skills
 
-Five agent skills for a local, non-destructive photography pipeline: cull → compose → develop → render → export. Everything runs on CPU, offline, and never modifies the originals.
+Five agent skills for an unattended, local photography pipeline. The default order is cull → develop → compose → render → export. Processing runs offline on CPU and preserves the originals.
+
+```powershell
+python photo-export/scripts/run_pipeline.py --source "C:\path\to\session" --recursive
+```
+
+The pipeline handles JPEG and Sony ARW, with or without a matching camera JPEG. It keeps the original framing for uncertain crops and copies only successful renders from the current run. Use a new `--export-dir` to deliver a revised set alongside previous deliveries.
+
+Automatic editing compares close frames even when the light changes, uses better-lit comparable frames to guide tonal corrections, and reduces colour noise before export. Composition can trim a clearly defined graphic at the top edge when the subjects have room, with a conservative fallback to the original framing.
 
 | # | Skill | What it does |
 |---|-------|--------------|
@@ -8,7 +16,7 @@ Five agent skills for a local, non-destructive photography pipeline: cull → co
 | 2 | [`photo-compose`](photo-compose/SKILL.md) | Deterministic geometry on the cull keepers: horizon/level, verticals/perspective, saliency, focal elements, face gaze and movement space. Proposes and ranks rotation + smart-crop candidates and writes Camera Raw geometry XMP (straighten, crop, orientation) plus an accept/reject/adjust report. |
 | 3 | [`photo-develop`](photo-develop/SKILL.md) | Sony ARW develop: exposure, white balance, tone with a per-frame tone curve, previews, Lightroom/Camera Raw XMP and a session report. Reuses `photo-cull` `scores.json` instead of re-running pre-cull. |
 | 4 | [`photo-render`](photo-render/SKILL.md) | Deterministic renderer: applies the edits already present in matching `*.xmp` sidecars to the RAW (or supported image) and writes finished sRGB JPEG/TIFF/PNG. Reports applied vs unsupported fields honestly. |
-| 5 | [`photo-export`](photo-export/SKILL.md) | Non-destructive export that chains the three preceding stages and copies finished sRGB images into `<source>/Export`. Collision-safe names, stable order, optional `export-summary.json` manifest. |
+| 5 | [`photo-export`](photo-export/SKILL.md) | Runs the four processing stages and copies finished sRGB images into `<source>/Export`. Collision-safe names, stable order and an `export-summary.json` manifest. |
 
 Usage instructions, flags and guarantees live in each skill's `SKILL.md` and `references/`.
 
@@ -58,7 +66,7 @@ python -m unittest discover -s photo-render\scripts\tests -v
 python -m unittest discover -s photo-export\tests -v
 ```
 
-`photo-export\tests\test_e2e_real.py` is an end-to-end test bound to the original author's machine paths; treat it as a reference and expect to adjust the paths before running it.
+`photo-export\tests\test_e2e_real.py` exercises the checkout with a real Sony RAW. Set `FOTOTECA_TEST_ARW` to a sample path if the local fixture is unavailable.
 
 ## Licence and credits
 

@@ -1,15 +1,15 @@
 ---
 name: photo-compose
-description: Local CPU-only non-destructive intelligent composition step for the photo pipeline (photo-cull -> photo-compose -> photo-develop -> photo-export). Analyses each photo-cull keeper for horizon/level (accidental tilt), verticals/perspective, saliency, focal elements, face gaze and movement space, then proposes and ranks rotation + smart-crop candidates and writes Camera Raw geometry XMP (straighten + crop + orientation) plus an interactive accept/reject/adjust report. Deterministic geometry in code; semantic/aesthetic judgment supplied by a multimodal agent via semantic.json. Use when the user asks to straighten horizons, level or fix tilt, crop or re-crop smartly, improve composition/framing, apply rule-of-thirds / golden ratio / negative space / gaze space, rotate photos, fix perspective or vertical lines, choose an aspect ratio, or to run/repair the composition step of a photo batch. Originals are read-only; nothing is written into the source except by photo-export's own Export folder.
+description: Local CPU-only non-destructive intelligent composition step for the photo pipeline (photo-cull -> photo-develop -> photo-compose -> photo-export). Analyses each photo-cull keeper for horizon/level (accidental tilt), verticals/perspective, saliency, focal elements, face gaze and movement space, then proposes and ranks rotation + smart-crop candidates and writes Camera Raw geometry XMP (straighten + crop + orientation) plus an interactive accept/reject/adjust report. Deterministic geometry in code; semantic/aesthetic judgment supplied by a multimodal agent via semantic.json. Use when the user asks to straighten horizons, level or fix tilt, crop or re-crop smartly, improve composition/framing, apply rule-of-thirds / golden ratio / negative space / gaze space, rotate photos, fix perspective or vertical lines, choose an aspect ratio, or to run/repair the composition step of a photo batch. Originals are read-only; nothing is written into the source except by photo-export's own Export folder.
 ---
 
 # photo-compose
 
-Intelligent, reversible **composition** stage. It sits between `photo-cull` and
-`photo-develop`:
+Intelligent, reversible **composition** stage. It takes the triage selection
+and merges its geometric decisions with existing develop XMP.
 
 ```
-photo-cull -> photo-compose -> photo-develop -> photo-export
+photo-cull -> photo-develop -> photo-compose -> photo-export
 ```
 
 It never develops tone and never exports pixels; it only decides **geometry**
@@ -59,7 +59,13 @@ python "$env:USERPROFILE\.config\opencode\skills\photo-compose\scripts\run_pipel
   --compose-xmp "$S\photo-compose\xmp" --develop "$S\photo-ai\xmp" --output "$S\xmp-merged"
 ```
 
-One command for the whole chain (reusing siblings' CLIs):
+Use `photo-export` for the unattended chain, or the `pipeline` subcommand below
+when passing composition options. Standalone `compose --automatic` and both
+unattended entry points keep the original framing for uncertain proposals.
+They can also trim a rectangular graphic touching the top edge if its lower
+boundary is clear and the crop has room above the people. A dark foreground
+strip may be trimmed when it is separated from the stage and clears protected
+regions.
 
 ```powershell
 python "$env:USERPROFILE\.config\opencode\skills\photo-compose\scripts\run_pipeline.py" pipeline `
