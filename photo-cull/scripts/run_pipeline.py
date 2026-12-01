@@ -25,6 +25,7 @@ from pipeline import grouping as GGRP
 from pipeline import perceptual as P
 from pipeline import report as RP
 from pipeline import editorial
+from pipeline import subject as SUBJ
 from pipeline.faces import FaceAnalyzer
 from pipeline.sources import captures, raw_proxy
 
@@ -78,6 +79,9 @@ def main() -> None:
     else:
         print("Face detection disabled.")
 
+    focus = SUBJ.SubjectFocus(C.FOCALNET_MODEL)
+    print("Subject focus check " + ("enabled" if focus.available else "unavailable (no saliency model)"))
+
     records: list[Dict[str, Any]] = []
     phashes: Dict[str, bytes] = {}
     dhashes: Dict[str, bytes] = {}
@@ -92,6 +96,7 @@ def main() -> None:
         # Pixel metrics.
         bgr, gray = M.load_gray(src, target_width=C.ANALYSIS_WIDTH)
         m = M.measure_gray(gray, C.BAND_PERIOD_MIN, C.BAND_PERIOD_MAX)
+        m["subject_sharpness"] = focus.measure(bgr, gray)
         descriptions[fname] = editorial.describe(bgr, gray)
 
         # EXIF (JPEG primary, ARW fill-in).
@@ -141,7 +146,19 @@ def main() -> None:
     # --- Group into sequences + near-duplicate clusters ---------------------
     filenames = [r["file"] for r in records]
     frame_numbers = {r["file"]: r["frame"] for r in records}
-    quality = {r["file"]: r["score"] for r in records}
+    # Missed focus on the subject: review, and lose the lead to a sharp sibling.
+    soft_limit = SUBJ.soft_threshold([r["metrics"].get("subject_sharpness") for r in records],
+                                     C.SUBJECT_SOFT_RATIO, C.SUBJECT_SOFT_FALLBACK)
+    for r in records:
+        value = r["metrics"].get("subject_sharpness")
+        if value is not None and value < soft_limit and r["technical_category"] == "KEEP":
+            r["technical_category"] = "REVIEW"
+            note = f"sujeito pouco nítido (foco no sujeito={value:.2f})"
+            r["review"].append(note)
+            r["reasons"].append(note)
+    quality = {r["file"]: r["score"] - (C.SUBJECT_SOFT_PENALTY
+                                        if (r["metrics"].get("subject_sharpness") or 1e9) < soft_limit else 0)
+               for r in records}
     eligible = {r["file"] for r in records if r["technical_category"] in {"KEEP", "REVIEW"}}
 
     print("Grouping photos into sequences / near-duplicate clusters ...")
@@ -170,6 +187,8 @@ def main() -> None:
         r["reasons"] = fin["reasons"]
 
     editorial.curate(records, descriptions)
+    for change in SUBJ.drop_soft_keepers(records, soft_limit):
+        print(f"  subject focus: {change}")
 
     # Write report + JSON.
     print("Building report ...")

@@ -72,7 +72,14 @@ def load_oriented(source_path: str, orientation_override=None,
     code = int(orientation_override) if orientation_override in ORIENTATIONS else int(source_orient)
     if code not in ORIENTATIONS:
         code = 1
-    oriented = R._apply_orientation(img, code)
+    cfg = siblings.render_config_module()
+    if _ext(source_path) in cfg.RAW_EXTS and code == int(source_orient):
+        # LibRaw's postprocess already applies the camera's flip: the decoded
+        # RAW is upright. Rotating it again would analyze a sideways portrait.
+        oriented = img
+        original_size = oriented_dimensions(img.size[0], img.size[1], code)
+    else:
+        oriented = R._apply_orientation(img, code)
     if max_dim and max_dim > 0 and max(oriented.size) > max_dim:
         scale = max_dim / max(oriented.size)
         new = (max(1, round(oriented.size[0] * scale)), max(1, round(oriented.size[1] * scale)))

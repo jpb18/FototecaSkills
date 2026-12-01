@@ -102,6 +102,28 @@ def render_config_module():
     return importlib.import_module("photo_render_pipeline.config")
 
 
+# ---- photo-cull (reused read-only) --------------------------------------- #
+def photo_cull_subject():
+    """photo-cull pipeline.subject (saliency model wrapper, subject focus)."""
+    return _load_module("photo_cull_subject", os.path.join(PHOTO_CULL_SCRIPTS, "pipeline", "subject.py"))
+
+
+_subject_focus = None
+
+
+def subject_importance(rgb):
+    """Saliency map (0..1) of an RGB image from the shared focalnet model, or None."""
+    global _subject_focus
+    try:
+        if _subject_focus is None:
+            _subject_focus = photo_cull_subject().SubjectFocus(FOCALNET_ONNX)
+        if not _subject_focus.available:
+            return None
+        return _subject_focus.importance(rgb[:, :, ::-1].copy())
+    except Exception:
+        return None
+
+
 # ---- photo-develop (reused read-only) ------------------------------------ #
 def photo_develop_raw():
     """photo-develop pipeline.raw (decode_image, decode_size, …)."""

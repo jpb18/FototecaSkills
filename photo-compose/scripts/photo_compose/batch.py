@@ -49,7 +49,7 @@ def run_compose(source: str, cull_dir: str, output: str, *,
               "min_output_dim": min_output_dim, "min_crop_area": min_crop_area,
               "min_keep": min_keep, "allow_aspect_change": allow_aspect_change,
               "aspect_choices": list(aspect_choices), "analysis_max_dim": analysis_max_dim,
-              "preserve_tilt": preserve_tilt, "no_faces": no_faces, "version": 4}
+              "preserve_tilt": preserve_tilt, "no_faces": no_faces, "version": 7}
     p_hash = params_hash(params)
     state = load_state(output)
     completed = state.setdefault("completed", {})

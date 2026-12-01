@@ -15,6 +15,7 @@ from PIL import Image
 
 from . import focal as F
 from . import distractions
+from . import framing
 from . import geometry as G
 from . import horizon as H
 from . import orientation as O
@@ -185,6 +186,15 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
         guard.extend(tuple(f["box"]) for f in (cull_record.get("face") or {}).get("faces", [])
                      if f.get("box") and f["area"] >= 0.0007 and f["box"][1] >= 0.19)
         edge = distractions.edge_crop(rgb, guard)
+        importance = siblings.subject_importance(rgb)
+        if importance is not None:
+            stage = framing.stage_framing(rgb, importance, guard, screen_bottom=edge[1] if edge else None)
+            if stage:
+                stage_crop, stage_people = stage
+                cands.append(P.Candidate(id="stage_frame", angle_deg=0, crop=stage_crop, aspect="free",
+                                         kind="crop", notes=["frame the people on stage, without the "
+                                                             "audience below and the screen above"]))
+                edge = None              # the stage crop already leaves the screen out
         if edge:
             edge = keep_frame_aspect(edge, guard)
         if edge and G.crop_area_fraction(edge) >= max(min_keep, min_crop_area):
@@ -200,6 +210,8 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
     for candidate in cands:
         if candidate.id == "clean_edges" and min(candidate.output_resolution) >= min_output_dim:
             candidate.score.total = min(1.0, candidate.score.total + 0.14)
+        if candidate.id == "stage_frame" and min(candidate.output_resolution) >= min_output_dim:
+            candidate.score.total = min(1.0, candidate.score.total + 0.22)
     best, improvement = P.select_best(cands, min_improvement=min_improvement)
     original = next(c for c in cands if c.id == "original")
 
@@ -210,6 +222,9 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
     levelled = False
     if level_tilt is not None and abs(best.angle_deg) < LEVEL_MIN_DEG:
         candidate = levelled_candidate(best, level_tilt, W, Hh)
+        if best.id == "stage_frame" and not _keeps_box(candidate, stage_people, W, Hh):
+            # levelling shrinks the crop: never at the cost of a person on the edge
+            candidate = levelled_candidate(original, level_tilt, W, Hh)
         candidate = P.evaluate_candidates(
             oriented, [candidate], focal, width=W, height=Hh, orientation=orientation,
             min_output_px=min_output_px, preserve_symmetry=bool(semantic.get("symmetry")),
@@ -232,7 +247,7 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
     partial = _partial_cropped(focal, best.crop)
     tilt_uncertain = horizon_tilt is not None and 0.4 <= abs(horizon_tilt) < min_angle_deg
     confidence = _confidence(geo_refs, sal, focal, improvement, semantic, best)
-    if best.id == "clean_edges":
+    if best.id in ("clean_edges", "stage_frame"):
         confidence = max(0.7, confidence)
     # a candidate that already rotates by the confident tilt is a levelling too
     if level_tilt is not None and abs(best.angle_deg - G.horizon_tilt_to_angle(level_tilt)) < 0.3:
@@ -244,7 +259,8 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
         or confidence < 0.45
         or partial
         or tilt_uncertain
-        or (best.id != "original" and not levelled and improvement < 2 * min_improvement)
+        or (best.id not in ("original", "stage_frame") and not levelled
+            and improvement < 2 * min_improvement)
         or min(geom["output_resolution"].values()) < min_output_dim
     )
     rationale = _rationale(best, improvement, horizon_tilt, sal, focal, partial, semantic)
@@ -379,6 +395,17 @@ def keep_frame_aspect(crop: G.Crop, guard: Sequence = ()) -> Optional[G.Crop]:
            or bx[3] > out[3] + 1e-6 for bx in boxes):
         return None
     return G.clamp_crop(out)
+
+
+def _keeps_box(candidate, box, width: int, height: int) -> bool:
+    """Whether a (rotated) candidate crop still contains ``box`` of the unrotated frame."""
+    sw, sh = G.straightened_size(width, height, candidate.angle_deg)
+    ox, oy = (sw - width) / 2.0, (sh - height) / 2.0
+    l, t, r, b = candidate.crop
+    bl, bt, br, bb = ((box[0] * width + ox) / sw, (box[1] * height + oy) / sh,
+                      (box[2] * width + ox) / sw, (box[3] * height + oy) / sh)
+    tol = 0.005
+    return l <= bl + tol and r >= br - tol and t <= bt + tol and b >= bb - tol
 
 
 def levelled_candidate(best, tilt: float, width: int, height: int):
