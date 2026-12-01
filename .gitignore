@@ -9,6 +9,9 @@ venv/
 # Job output / session artefacts
 photo-ai/
 Export/
+*.photo-export-work/
+pre-cull-report/
+photo-develop/docs/evidence/
 *.report.html
 
 # Local agent/session state
