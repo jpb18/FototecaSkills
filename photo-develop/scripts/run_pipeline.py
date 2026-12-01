@@ -17,7 +17,7 @@ How a frame is developed
 5. Sync each lighting setup like a photographer would: one absolute white
    balance per setup (the median of the renderer's as-shot values, decided
    before step 2 so the baseline already carries it), one rendered brightness
-   for one light (exposure synced through the capture EV), the same colour
+   for the lit subject (key luminance, with a floor for dark setups), the same colour
    intensity, and curves pulled 60% towards the setup median.
 
 Everything is deterministic, local and read-only on the source. No GPU, no
@@ -133,6 +133,24 @@ def resolve_white_balance(measured, scene_wb):
     return out
 
 
+def key_luminance(rgb) -> float:
+    """Linear luminance at the key percentile: the lit subject, not the dark surround."""
+    return float(np.percentile(tone.luminance(rgb), C.KEY_PERCENTILE))
+
+
+def tonal_recovery(rgb):
+    """Shadows/Highlights from the estimated render (sRGB-encoded 0..1)."""
+    luma = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+    dark = float((luma < 0.10).mean())
+    clipped = float((np.max(rgb, axis=-1) >= 0.97).mean())
+    shadows = 0 if dark < C.SHADOW_AREA_MIN else int(round(min(
+        C.MAX_SHADOW_RECOVERY, 15 + 120 * (dark - C.SHADOW_AREA_MIN))))
+    highlights = 0 if clipped < C.HIGHLIGHT_AREA_MIN else -int(round(min(
+        C.MAX_HIGHLIGHT_RECOVERY, 20 + 800 * clipped)))
+    return {"Shadows2012": shadows, "Highlights2012": highlights,
+            "dark_fraction": round(dark, 4), "clipped_fraction": round(clipped, 4)}
+
+
 def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
                  fast: bool = False, wb_trim: bool = False, scene_wb=None):
     """Measure, render the identity baseline, and derive the sidecar settings."""
@@ -190,6 +208,12 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
         settings["Temperature"] = int(wb["Temperature"])
         settings["Tint"] = int(wb["Tint"])
 
+    # Tonal recovery, as a photographer would do on a stage or hall frame: open
+    # large dark areas (audience, shadows) and hold back blown areas (screens,
+    # spotlights) that the camera JPEG target leaves as they were.
+    recovery = tonal_recovery(renderer.apply_edits(identity, settings))
+    settings.update({k: v for k, v in recovery.items() if k in settings})
+
     # Chroma: estimate the render without vibrance, then set vibrance from the
     # measured ratio. Luminance is preserved, so this does not move the tone.
     probe = renderer.apply_edits(identity, {k: v for k, v in settings.items() if k != "Vibrance"})
@@ -214,6 +238,10 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
 
     rationale = {
         "baseline": baseline_method,
+        "tonal_recovery": recovery,
+        # linear luminance of the bright part of the frame (lit stage/subject);
+        # pass 2 syncs this across a lighting setup and applies a floor
+        "key_luminance": round(key_luminance(final), 5),
         "target": ("scene-normalized camera JPEG" if lift else "camera JPEG")
                   if reference is not None else "identity render (no reference)",
         "exposure_anchor": exposure_anchor if lift else None,
@@ -543,31 +571,36 @@ def main():
     # ---- pass 2: sync each lighting setup ---------------------------------
     if not args.no_scene_grouping and plans:
         raw_items = [m for m in plans if m["raw"].suffix.casefold() not in {".jpg", ".jpeg"}]
+        floor = float(tone.srgb_to_linear(np.array(C.KEY_FLOOR_SRGB)))
         for index, members in enumerate(session.build_scenes(raw_items), 1):
-            if len(members) < 2:
-                continue
-            group_settings = scene.median_settings([m["raw_plan"] for m in members])
-            group_curve = ({"ToneCurvePV2012": group_settings["ToneCurvePV2012"]}
-                           if group_settings.get("ToneCurvePV2012") else {})
-            for item in members:
-                item["plan"] = scene.blend_into_frame(item["raw_plan"], group_curve,
-                                                      C.SCENE_GROUP_WEIGHT)
-                # one colour intensity per setup, like a synced edit
-                for key in ("Vibrance", "Saturation"):
-                    if key in group_settings:
-                        item["plan"][key] = int(round(group_settings[key]))
-            synced = session.sync_exposure(members, C.SCENE_EXPOSURE_SYNC)
+            if len(members) >= 2:
+                group_settings = scene.median_settings([m["raw_plan"] for m in members])
+                group_curve = ({"ToneCurvePV2012": group_settings["ToneCurvePV2012"]}
+                               if group_settings.get("ToneCurvePV2012") else {})
+                for item in members:
+                    item["plan"] = scene.blend_into_frame(item["raw_plan"], group_curve,
+                                                          C.SCENE_GROUP_WEIGHT)
+                    # one colour intensity per setup, like a synced edit
+                    for key in ("Vibrance", "Saturation"):
+                        if key in group_settings:
+                            item["plan"][key] = int(round(group_settings[key]))
+            # one brightness for the lit subject of the setup, never below the floor
+            synced = session.sync_exposure(members, C.SCENE_EXPOSURE_SYNC, floor=floor)
             for item in members:
                 before = item["plan"].get("Exposure2012")
                 if item["stem"] in synced:
+                    item["plan"] = dict(item["plan"])
                     item["plan"]["Exposure2012"] = synced[item["stem"]]
                 _clamp(item["plan"])
+                if len(members) < 2:
+                    continue
                 item["scene_group"] = {
                     "scene": index,
                     "size": len(members),
                     "curve_weight": C.SCENE_GROUP_WEIGHT,
                     "exposure_sync": C.SCENE_EXPOSURE_SYNC if item["stem"] in synced else 0.0,
                     "exposure_before_sync": before,
+                    "key_luminance": item["rationale"].get("key_luminance"),
                     "capture_ev": round(session.capture_ev(item["row"]) or 0.0, 3),
                     "white_balance": (item["rationale"].get("white_balance") or {}).get("mode"),
                 }
@@ -747,7 +780,8 @@ def _write_outputs(out, source, all_records, selected, plans, completed, visual_
         "completed_outputs": len(completed),
         "engine": {"version": C.ENGINE_VERSION, "tone": "percentile residual curve",
                    "curve_strength": C.CURVE_STRENGTH, "scene_group_weight": C.SCENE_GROUP_WEIGHT,
-                      "scene_exposure_sync": C.SCENE_EXPOSURE_SYNC},
+                      "scene_exposure_sync": C.SCENE_EXPOSURE_SYNC,
+                      "key_percentile": C.KEY_PERCENTILE, "key_floor_srgb": C.KEY_FLOOR_SRGB},
         "fidelity": {
             "primary_metric": "OKLab tone distribution (percentile L) and chroma ratio, "
                               "measured on the rendered preview vs the target; geometry-free",

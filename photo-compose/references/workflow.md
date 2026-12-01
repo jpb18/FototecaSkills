@@ -10,6 +10,10 @@ cull → develop → compose → render → export
 `scores.json` from culling. Pass `--merged-develop` to combine its geometry
 with existing tone and colour adjustments.
 
+## Levelling and aspect ratio in automatic mode
+
+A tilt that the reference lines agree on is always levelled, whatever the composition score says. The horizon or stage edge must be at least 0.85 confident, and the verticals, if they are confident too, must agree within 1.5°. The chosen framing is rotated and kept inside the black-free region (`levelled`, `level_tilt_deg` in the manifest). A crop that trims a graphic at the top edge keeps the frame's aspect ratio. If keeping that ratio would cut a protected subject, the crop is dropped and the original framing is kept.
+
 ## 2. Manual flow
 
 ```powershell

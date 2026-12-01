@@ -192,13 +192,30 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(wb, {"Temperature": 4250, "Tint": 15})
         self.assertIsNone(session.scene_white_balance([None]))
 
-    def test_exposure_sync_equalizes_rendered_light(self):
-        items = [_shot("a", "10:00:00", exposure=0.1),
-                 _shot("b", "10:00:05", shutter="1/200", exposure=0.6),   # 1 EV less captured
+    def test_exposure_sync_equalizes_the_lit_subject(self):
+        items = [_shot("a", "10:00:00", exposure=0.1), _shot("b", "10:00:05", exposure=0.6),
                  _shot("c", "10:00:09", exposure=0.3)]
+        for item, key in zip(items, (0.40, 0.20, 0.40)):   # b: wide frame rendered a stop darker
+            item["rationale"] = {"key_luminance": key}
         synced = session.sync_exposure(items)
-        totals = [session.capture_ev(i["row"]) + synced[i["stem"]] for i in items]
-        self.assertAlmostEqual(max(totals) - min(totals), 0.0, places=1)
+        self.assertEqual(synced["a"], 0.1)
+        self.assertAlmostEqual(synced["b"], 1.6, places=2)
+
+    def test_exposure_floor_lifts_a_dark_setup(self):
+        items = [_shot("a", "10:00:00", exposure=0.0), _shot("b", "10:00:05", exposure=0.0)]
+        for item in items:
+            item["rationale"] = {"key_luminance": 0.1}
+        synced = session.sync_exposure(items, floor=0.2)
+        self.assertEqual((synced["a"], synced["b"]), (1.0, 1.0))
+
+    def test_tonal_recovery_opens_dark_areas_and_holds_highlights(self):
+        img = np.full((100, 100, 3), 0.5, np.float32)
+        self.assertEqual(run_pipeline.tonal_recovery(img)["Shadows2012"], 0)
+        img[:40] = 0.02      # dark audience
+        img[:5, :20] = 1.0   # blown screen corner
+        rec = run_pipeline.tonal_recovery(img)
+        self.assertGreater(rec["Shadows2012"], 0)
+        self.assertLess(rec["Highlights2012"], 0)
 
     def test_trim_needs_an_absolute_base(self):
         trim = {"Temperature": -80, "Tint": 2, "reason": "neutral patch"}

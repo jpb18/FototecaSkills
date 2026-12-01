@@ -106,7 +106,7 @@ CONSISTENCY_SCENE_BUCKETS = 1  # (reserved)
 # --- Tone engine -----------------------------------------------------------------
 # Bumped whenever the decision maths changes: invalidates .state.json entries so
 # an incremental run recomputes instead of silently mixing two engines.
-ENGINE_VERSION = 14
+ENGINE_VERSION = 15
 
 # Resolution used for measurement and for the identity baseline render. Small on
 # purpose: tone percentiles are stable at 1024 px and a LightCraft identity render
@@ -125,6 +125,22 @@ SCENE_GROUP_WEIGHT = 0.60
 # Share of the exposure difference removed inside a lighting setup (1 = the
 # whole setup renders one brightness for one light, like a synced edit).
 SCENE_EXPOSURE_SYNC = 1.0
+# Exposure is synced on the "key": this percentile of linear luminance, i.e. the
+# lit stage or subject, so a wide frame with a dark audience is not brightened
+# less than a tight frame of the same light.
+KEY_PERCENTILE = 85
+# Floor for the key brightness of a lighting setup (sRGB-encoded, 0..1). A setup
+# whose key renders darker is lifted as a whole.
+KEY_FLOOR_SRGB = 0.66
+MAX_KEY_CORRECTION_EV = 1.5
+
+# --- Tonal recovery -------------------------------------------------------------
+# Fraction of very dark pixels (sRGB < 0.10) above which Shadows is opened.
+SHADOW_AREA_MIN = 0.10
+MAX_SHADOW_RECOVERY = 50
+# Fraction of clipped pixels above which Highlights is pulled back.
+HIGHLIGHT_AREA_MIN = 0.01
+MAX_HIGHLIGHT_RECOVERY = 60
 
 # Sensor headroom below which highlight recovery is not worth a slider move.
 SENSOR_CLIP_NOTE_THRESHOLD = 0.0005

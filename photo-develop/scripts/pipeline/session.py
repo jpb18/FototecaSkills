@@ -17,9 +17,9 @@ This module reproduces the sync step deterministically:
 * ``scene_white_balance`` picks one absolute Temperature/Tint per scene, the
   median of the renderer's "as shot" values, so the session keeps the warmth
   the camera saw on average while every frame shares it.
-* ``sync_exposure`` equalizes the light that reaches the final image. Under one
-  light, ``log2(t * ISO / N^2) + Exposure2012`` is the brightness of the same
-  subject in the render, so frames get the scene median of that sum.
+* ``sync_exposure`` gives the lit subject of every frame in a setup the same
+  rendered brightness (the setup median of the key luminance, with a floor so a
+  dark setup is lifted as a whole).
 """
 from __future__ import annotations
 
@@ -147,20 +147,29 @@ def scene_white_balance(as_shot: List[Optional[Dict[str, float]]]) -> Optional[D
     return {"Temperature": int(round(1e6 / mired / 10.0) * 10), "Tint": int(round(tint))}
 
 
-def sync_exposure(items: List[Dict[str, Any]], strength: float = 1.0) -> Dict[str, float]:
-    """Exposure2012 per stem so the scene renders one brightness for one light."""
-    totals = {}
+def sync_exposure(items: List[Dict[str, Any]], strength: float = 1.0,
+                  floor: float = 0.0) -> Dict[str, float]:
+    """Exposure2012 per stem so the setup's lit subject renders one brightness.
+
+    Each item carries ``rationale.key_luminance``: the linear luminance of the
+    bright part of its estimated render at ``raw_plan.Exposure2012``. The target
+    is the setup median, raised to ``floor`` (linear) when the whole setup is
+    dark. Measuring the key instead of the mean keeps a wide frame with a dark
+    audience as bright on stage as a tight frame of the same light.
+    """
+    keys = {}
     for item in items:
-        ev = capture_ev(item.get("row") or {})
-        exposure = (item.get("plan") or {}).get("Exposure2012")
-        if ev is None or not isinstance(exposure, (int, float)):
+        key = (item.get("rationale") or {}).get("key_luminance")
+        exposure = (item.get("raw_plan") or item.get("plan") or {}).get("Exposure2012")
+        if not isinstance(key, (int, float)) or key <= 0 or not isinstance(exposure, (int, float)):
             continue
-        totals[item["stem"]] = (ev, float(exposure))
-    if len(totals) < 2:
+        keys[item["stem"]] = (float(key), float(exposure))
+    if not keys:
         return {}
-    target = float(np.median([ev + exp for ev, exp in totals.values()]))
+    target = float(np.median([k for k, _ in keys.values()]))
+    target = max(target, float(floor))
     out = {}
-    for stem, (ev, exposure) in totals.items():
-        delta = float(np.clip(target - (ev + exposure), -MAX_EXPOSURE_SYNC, MAX_EXPOSURE_SYNC))
+    for stem, (key, exposure) in keys.items():
+        delta = float(np.clip(math.log2(target / key), -MAX_EXPOSURE_SYNC, MAX_EXPOSURE_SYNC))
         out[stem] = round(float(np.clip(exposure + strength * delta, -2.0, 2.0)), 2)
     return out

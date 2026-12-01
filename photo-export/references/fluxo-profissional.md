@@ -38,6 +38,11 @@ Uma sessão de palco (Sony A7 III, exposição manual a 1/100 s, f/8 e ISO 640) 
 
 `photo-develop` passou a fazer o passo 4. Agrupa por pausa no disparo e por exposição captada (tempo, abertura e ISO) e aplica a cada grupo um balanço de brancos absoluto. Esse valor é a mediana dos valores "como disparado". Equaliza também a luz final (EV captado + `Exposure2012`), usa a mesma saturação e aproxima a curva 60% da mediana do grupo. O `--wb-trim` só é aplicado sobre esse valor absoluto. Usa `--no-scene-wb` para voltar ao comportamento anterior.
 
+Numa segunda ronda, a revisão visual mostrou mais dois problemas, que também foram corrigidos:
+
+- **Fotografias escuras.** A sincronização igualava a exposição física. Por isso, anulava o levantamento das fotografias largas com público escuro, e as fotografias do salão ficavam com sombras fechadas. Agora sincroniza o brilho do palco ou do sujeito e aplica um mínimo por grupo. Também abre as sombras e protege as zonas queimadas.
+- **Linhas de referência.** Inclinações de 1 a 2° com o horizonte bem detetado ficavam por corrigir, porque a melhoria de composição era "pequena". Agora uma inclinação confirmada pelas linhas é sempre corrigida. Os recortes que cortam o ecrã do topo mantêm a proporção 3:2 em vez de criarem faixas panorâmicas.
+
 ## Lacunas ainda em aberto
 
 - A triagem ainda pode manter duas ou três imagens quase iguais do mesmo momento quando os grupos de duplicados ficam separados.
