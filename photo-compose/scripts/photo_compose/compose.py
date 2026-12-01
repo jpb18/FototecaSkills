@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image
 
 from . import focal as F
+from . import distractions
 from . import geometry as G
 from . import horizon as H
 from . import orientation as O
@@ -63,15 +64,7 @@ def build_source_index(source_dir: str, recursive: bool, output_dir: Optional[st
 
 
 def select_keepers(scores: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Reuse photo-develop `select_photos` keepers; fallback `is_keeper==true`."""
-    try:
-        ci = siblings.photo_develop_cull_input()
-        sel = ci.select_photos(scores, strategy="keepers")
-        if sel:
-            return list(sel)
-    except Exception:
-        pass
-    return [r for r in scores if isinstance(r, dict) and r.get("is_keeper") is True]
+    return siblings.photo_develop_cull_input().automatic_keepers(scores)
 
 
 def load_cull(cull_arg: str) -> List[Dict[str, Any]]:
@@ -127,7 +120,8 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
                   aspect_choices: Sequence[str] = ("keep",),
                   detect_faces_flag: bool = True,
                   source_orientation_override=None,
-                  full_oriented_max_dim: int = 0) -> Dict[str, Any]:
+                  full_oriented_max_dim: int = 0,
+                  prefer_clean_edges: bool = False) -> Dict[str, Any]:
     """Full deterministic analysis + candidate selection for one photo. No I/O writes."""
     semantic = semantic or {}
     # oriented full-res analysis image (orientation EXIF-corrected); reuse photo-render decode
@@ -184,12 +178,26 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
         min_keep=min_keep, aspect_choices=aspect_choices, allow_aspect_change=allow_aspect_change,
         min_output_px=min_output_px, protected=protected_boxes, semantic=semantic)
 
+    if prefer_clean_edges:
+        guard = protected_boxes + [f.box for f in focal if f.protect]
+        # Also protect distant people measured during culling. Stage positions
+        # are normalized to the oriented proxy in both skills.
+        guard.extend(tuple(f["box"]) for f in (cull_record.get("face") or {}).get("faces", [])
+                     if f.get("box") and f["area"] >= 0.0007 and f["box"][1] >= 0.19)
+        edge = distractions.edge_crop(rgb, guard)
+        if edge and G.crop_area_fraction(edge) >= max(min_keep, min_crop_area):
+            cands.append(P.Candidate(id="clean_edges", angle_deg=0, crop=edge, aspect="free",
+                                     kind="crop", notes=["trim a strong graphic edge above the scene"]))
+
     cands = P.evaluate_candidates(
         oriented, cands, focal, width=W, height=Hh, orientation=orientation,
         min_output_px=min_output_px, preserve_symmetry=bool(semantic.get("symmetry")),
         intentional_tilt=preserve_tilt_eff, min_crop_area=min_crop_area,
         min_output_dim=min_output_dim, analysis_max_dim=analysis_max_dim)
 
+    for candidate in cands:
+        if candidate.id == "clean_edges" and min(candidate.output_resolution) >= min_output_dim:
+            candidate.score.total = min(1.0, candidate.score.total + 0.14)
     best, improvement = P.select_best(cands, min_improvement=min_improvement)
     original = next(c for c in cands if c.id == "original")
 
@@ -201,6 +209,8 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
     partial = _partial_cropped(focal, best.crop)
     tilt_uncertain = horizon_tilt is not None and 0.4 <= abs(horizon_tilt) < min_angle_deg
     confidence = _confidence(geo_refs, sal, focal, improvement, semantic, best)
+    if best.id == "clean_edges":
+        confidence = max(0.7, confidence)
     needs_review = bool(
         semantic.get("needs_manual_review")
         or confidence < 0.45
@@ -221,8 +231,8 @@ def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
             needs_review = True
 
     record = {
-        "id": _stem(source_path),
-        "stem": _stem(source_path),
+        "id": cull_record.get("asset_id") or _stem(source_path),
+        "stem": cull_record.get("asset_id") or _stem(source_path),
         "original_path": os.path.abspath(source_path),
         "cull_file": cull_record.get("file"),
         "cull_category": cull_record.get("category"),

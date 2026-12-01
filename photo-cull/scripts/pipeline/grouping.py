@@ -98,7 +98,8 @@ def _cluster_complete_linkage(indices: List[int], frame_numbers: Dict[str, int],
 def group_photos(filenames: List[str], frame_numbers: Dict[str, int],
                  phashes: Dict[str, bytes], dhashes: Dict[str, bytes],
                  quality: Dict[str, float],
-                 p_threshold: int = 64, d_threshold: int = 32) -> Dict[str, Any]:
+                 p_threshold: int = 64, d_threshold: int = 32,
+                 eligible: set[str] | None = None) -> Dict[str, Any]:
     """Main grouping. Returns structures used by the classifier.
 
     Returns:
@@ -127,10 +128,10 @@ def group_photos(filenames: List[str], frame_numbers: Dict[str, int],
                                            phashes, dhashes, C.SAME_MOMENT_MAX_FRAME_GAP)
         mom_list: List[Dict[str, Any]] = []
         for mi, moment in enumerate(moments):
-            # Rank the moment by quality; the keeper is the best non-defective
-            # photo (defect status is determined separately, so here we simply
-            # pick the highest quality).
-            moment_sorted = sorted(moment, key=lambda f: quality.get(f, 0.0), reverse=True)
+            # Prefer an eligible photo so an apparent technical score cannot
+            # hide an acceptable alternative in the moment.
+            moment_sorted = sorted(moment, key=lambda f: (eligible is None or f in eligible,
+                                                         quality.get(f, 0.0)), reverse=True)
             best = moment_sorted[0]
             cluster_best[best] = True
             for f in moment:

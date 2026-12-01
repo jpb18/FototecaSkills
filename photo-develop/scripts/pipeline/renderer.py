@@ -40,7 +40,7 @@ except Exception:  # pragma: no cover
     cv2 = None  # type: ignore
 
 from . import tone
-from .raw import decode_image
+from .raw import clean_chroma, decode_image
 
 XMP_NS = ('xmlns:x="adobe:ns:meta/" '
           'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
@@ -269,14 +269,18 @@ def render_preview(raw_path: str, dest: str, settings: Dict[str, Any],
                    size: int, lightcraft: Optional[str]) -> Tuple[str, Optional[str]]:
     """Render the sidecar to `dest`; return (renderer actually used, error or None)."""
     error: Optional[str] = None
+    cleanup = float(settings.get("ChromaCleanup") or 0)
     if lightcraft:
         settings_path = dest + ".settings.xmp"
         try:
             tmp = dest + ".lc-tmp.png"
             with open(settings_path, "wb") as fh:
-                fh.write(_xmp_bytes(settings, settings.get("ToneCurvePV2012")))
-            lightcraft_render(lightcraft, raw_path, settings_path, tmp, size=size)
+                camera_raw = {key: value for key, value in settings.items() if key != "ChromaCleanup"}
+                fh.write(_xmp_bytes(camera_raw, settings.get("ToneCurvePV2012")))
+            lightcraft_render(lightcraft, raw_path, settings_path, tmp, size=None if cleanup else size)
             rgb = _read_rgb(tmp)
+            if cleanup:
+                rgb = clean_chroma(np.rint(rgb * 255).astype(np.uint8), cleanup).astype(np.float32) / 255
             _save_jpeg(rgb, dest, size)
             return f"lightcraft-cli ({os.path.basename(lightcraft)})", None
         except Exception as exc:
@@ -289,6 +293,8 @@ def render_preview(raw_path: str, dest: str, settings: Dict[str, Any],
                     pass
     rgb = decode_image(raw_path, width=size).astype(np.float32) / 255.0
     out = apply_edits(rgb, settings)
+    if cleanup:
+        out = clean_chroma(np.rint(out * 255).astype(np.uint8), cleanup).astype(np.float32) / 255
     _save_jpeg(out, dest, size)
     return "builtin (LibRaw decode + documented XMP subset)", error
 

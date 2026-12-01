@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+from urllib.parse import quote
 from collections import defaultdict
 from typing import Dict, Any, List
 
@@ -27,8 +28,10 @@ from . import config as C
 def _make_thumbs(records: List[Dict[str, Any]]) -> None:
     os.makedirs(C.THUMB_DIR, exist_ok=True)
     for rec in records:
-        src = os.path.join(C.SOURCE_DIR, rec["file"])
-        dst = os.path.join(C.THUMB_DIR, rec["file"])
+        asset = rec["asset_id"]
+        src = (os.path.join(C.OUTPUT_DIR, "proxies", asset + ".jpg")
+               if rec["file"].lower().endswith(".arw") else os.path.join(C.SOURCE_DIR, rec["file"]))
+        dst = os.path.join(C.THUMB_DIR, asset + ".jpg")
         try:
             img = cv2.imread(src, cv2.IMREAD_COLOR)
             if img is None:
@@ -82,7 +85,7 @@ def _shot_html(rec: Dict[str, Any], similar_count: int = 0) -> str:
     similar_html = f'<span class="dups-count">{similar_count} similares</span>' if similar_count else ''
     return f'''
       <div class="shot" data-cat="{cat}">
-        <div class="thumb"><img src="thumbs/{os.path.basename(rec['file'])}" alt="{rec['file']}"></div>
+        <div class="thumb"><img src="thumbs/{quote(rec['asset_id'])}.jpg" alt="{rec['file']}"></div>
         <div class="info">
           <div class="shot-top">
             <span class="shot-file">{rec['file']}</span>

@@ -84,8 +84,7 @@ def median_settings(settings_list: List[Dict[str, Any]]) -> Dict[str, Any]:
         return {}
     out: Dict[str, Any] = {}
     for key in ("Exposure2012", "Vibrance", "Saturation", "Highlights2012",
-                "Shadows2012", "Whites2012", "Blacks2012", "Contrast2012",
-                "Sharpness", "LuminanceSmoothing", "ColorNoiseReduction"):
+                "Shadows2012", "Whites2012", "Blacks2012", "Contrast2012"):
         values = [float(s[key]) for s in settings_list if isinstance(s.get(key), (int, float))]
         if values:
             out[key] = float(np.median(values))

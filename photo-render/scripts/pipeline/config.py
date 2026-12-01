@@ -138,6 +138,7 @@ XMP_NS = {
     "stEvt": "http://ns.adobe.com/xap/1.0/sType/ResourceEvent#",
     "dc": "http://purl.org/dc/elements/1.1/",
     "lr": "http://ns.adobe.com/lightroom/1.0/",
+    "fototeca": "urn:fototeca:finishing:1.0",
 }
 CRS_NS = XMP_NS["crs"]
 TIFF_NS = XMP_NS["tiff"]
@@ -206,6 +207,7 @@ KNOWN_NON_RENDERING = frozenset({
 
 def supported_fields(renderer: str) -> frozenset:
     base = set(CORE_SUPPORTED)
+    base.add("fototeca:ChromaCleanup")
     if renderer == RENDERER_LIGHTCRAFT:
         base |= set(LIGHTCRAFT_EXTRA_SUPPORTED)
     # never double-count known non-rendering

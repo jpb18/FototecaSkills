@@ -65,6 +65,8 @@ def _photo_eye_state(face: Dict[str, Any]) -> tuple:
     if not faces:
         return "OPEN", "no face detected"
     states = [f.get("eye_state", "INDETERMINATE") for f in faces]
+    if all(s == "UNASSESSED" for s in states):
+        return "OPEN", "eyes unassessed on distant faces"
     if any(s == "CLOSED" for s in states):
         n_closed = sum(1 for s in states if s == "CLOSED")
         return "CLOSED", f"{n_closed} face(s) with closed eyes"
@@ -117,7 +119,11 @@ def classify(metrics: Dict[str, float], face: Dict[str, Any]) -> Dict[str, Any]:
     if sharp < C.SHARP_REJECT:
         reject.append(f"baixa nitidez (nitidez={sharp:.2f})")
     elif sharp < C.SHARP_KEEP:
-        review.append(f"nitidez intermediária (nitidez={sharp:.2f})")
+        acutance = metrics.get("edge_acutance")
+        if acutance is not None and acutance < 2.10:
+            reject.append(f"arestas pouco definidas na zona central (acutância={acutance:.2f})")
+        else:
+            review.append(f"nitidez intermediária (nitidez={sharp:.2f})")
 
     if motion < C.MOTION_REJECT:
         # Only treat as reject when sharpness is also low (true motion blur)

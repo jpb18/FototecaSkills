@@ -63,25 +63,29 @@ def _render_module():
     return siblings.render_module()
 
 
-def emit_for_record(out_dir: str, res: dict, *, merged_develop_xmp=None) -> dict:
+def emit_for_record(out_dir: str, res: dict, *, merged_develop_xmp=None, automatic=False) -> dict:
     """Write before/after/overlay previews + geometry XMP + (optional) merged XMP."""
     stem = res["record"]["stem"]
     previews_dir = os.path.join(out_dir, "previews")
     xmp_dir = os.path.join(out_dir, "xmp")
     best = res["best"]; orientation = res["orientation"]
     analysis = res["analysis"]
+    rec = res["record"]
+    angle, crop, changed = best.angle_deg, best.crop, rec["changed"]
+    use_original = automatic and rec["needs_manual_review"]
+    if use_original:
+        angle, crop, changed = 0.0, G.FULL_CROP, False
+        rec["automatic_geometry"] = "original_framing"
     os.makedirs(previews_dir, exist_ok=True); os.makedirs(xmp_dir, exist_ok=True)
 
     before_p = _save_jpg(analysis, os.path.join(previews_dir, f"{stem}_before.jpg"))
-    after_p = _save_jpg(res["render_after"], os.path.join(previews_dir, f"{stem}_after.jpg"))
+    after_p = _save_jpg(analysis if use_original else res["render_after"],
+                        os.path.join(previews_dir, f"{stem}_after.jpg"))
     overlay_p = write_overlay(
         analysis, stem, os.path.join(previews_dir, f"{stem}_overlay.jpg"),
-        angle_deg=best.angle_deg, crop=best.crop, horizon_tilt=res.get("horizon_tilt"),
+        angle_deg=angle, crop=crop, horizon_tilt=res.get("horizon_tilt"),
         saliency_center=res["record"]["saliency"]["center_of_mass"])
 
-    rec = res["record"]
-    angle = best.angle_deg; crop = best.crop
-    changed = rec["changed"]
     xmp_p = X.write_geometry_xmp(
         os.path.join(xmp_dir, f"{stem}.xmp"), angle, crop, orientation,
         has_crop=changed, extra_note=rec["rationale"][:200])

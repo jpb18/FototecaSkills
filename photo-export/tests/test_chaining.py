@@ -49,17 +49,19 @@ class ChainingBase(unittest.TestCase):
 
 
 class TestChainingOrder(ChainingBase):
-    def test_order_cull_develop_render_then_export(self):
+    def test_order_cull_develop_compose_render_then_export(self):
         before_src = _fakes.tree_hashes(self.source)
         before_skills = _fakes.tree_hashes(self.skills)
         rc = self.run_main(["--no-faces"])
         self.assertEqual(rc, 0)
         seq = [s["stage"] for s in self.stages()]
-        self.assertEqual(seq, ["cull", "develop", "render"])  # exact order
+        self.assertEqual(seq, ["cull", "develop", "compose", "render"])
 
         cull = self.stages()[0]["argv"]
         dev = self.stages()[1]
-        ren = self.stages()[2]["argv"]
+        compose = self.stages()[2]["argv"]
+        ren = self.stages()[3]["argv"]
+        self.assertIn("--automatic", compose)
 
         # photo-cull: only documented flags; output into <WORK>, not parent
         self.assertIn("--source", cull); self.assertIn("--output", cull)
@@ -87,7 +89,7 @@ class TestChainingOrder(ChainingBase):
         self.assertIn("--cull", ren); self.assertIn("--xmp", ren); self.assertIn("--output", ren)
         xmp = ren[ren.index("--xmp") + 1]
         self.assertEqual(os.path.normcase(xmp),
-                         os.path.normcase(os.path.join(self.work, "photo-ai", "xmp")))
+                         os.path.normcase(os.path.join(self.work, "photo-compose", "xmp-merged")))
         r_out = ren[ren.index("--output") + 1]
         self.assertEqual(os.path.normcase(r_out), os.path.normcase(os.path.join(self.work, "photo-render")))
         self.assertEqual(ren[ren.index("--format") + 1], "jpeg")
@@ -162,8 +164,10 @@ class TestChainingOrder(ChainingBase):
                             "--max-long-edge", "512", "--recursive", "--keep-pairs", "--emit-xmp",
                             "--renderer", "builtin", "--sample", "1"])
         self.assertEqual(rc, 0)
-        cull = self.stages()[0]["argv"]; dev = self.stages()[1]["argv"]; ren = self.stages()[2]["argv"]
+        cull = self.stages()[0]["argv"]; dev = self.stages()[1]["argv"]; ren = self.stages()[3]["argv"]
         self.assertIn("--no-faces", cull)
+        self.assertIn("--recursive", cull)
+        self.assertIn("--no-lightcraft", dev)
         self.assertIn("--no-previews", dev)
         self.assertEqual(dev[dev.index("--sample") + 1], "1")
         self.assertEqual(ren[ren.index("--format") + 1], "png")
@@ -195,7 +199,7 @@ class TestChainingOrder(ChainingBase):
 
     def test_max_long_edge_forwarded(self):
         self.run_main(["--max-long-edge", "1024"])
-        ren = self.stages()[2]["argv"]
+        ren = self.stages()[3]["argv"]
         self.assertEqual(ren[ren.index("--max-long-edge") + 1], "1024")
         manifest = json.load(open(os.path.join(self.source, "Export", "export-summary.json"), encoding="utf-8"))
         self.assertEqual(manifest["max_long_edge"], 1024)
@@ -214,7 +218,7 @@ class TestReuse(ChainingBase):
         with open(os.path.join(self.source, "Export", "export-summary.json"), encoding="utf-8") as fh:
             manifest = json.load(fh)
         self.assertTrue(manifest["reused"]["cull"] and manifest["reused"]["develop"] and manifest["reused"]["render"])
-        self.assertEqual(n, 3)
+        self.assertEqual(n, 4)
 
     def test_reuse_cull_and_xmp(self):
         self.assertEqual(self.run_main(), 0)

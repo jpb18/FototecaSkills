@@ -156,7 +156,7 @@ class FaceAnalyzer:
     def _detect_window(self, crop: np.ndarray) -> list:
         try:
             result = self._landmarker.detect(
-                mp.Image(mp.ImageFormat.SRGB, cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
+                mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)))
         except Exception:
             return []
         if result is None or result.face_landmarks is None:
@@ -205,7 +205,7 @@ class FaceAnalyzer:
         area_total = float(w * h)
 
         raw_faces = []
-        for (x0, y0, x1, y1) in self._windows(w, h):
+        def detect_window(x0, y0, x1, y1, metering_only=False):
             crop = img[y0:y1, x0:x1]
             cw, ch = crop.shape[1], crop.shape[0]
             if cw > self.target_width:
@@ -215,7 +215,16 @@ class FaceAnalyzer:
             for face in self._detect_window(crop):
                 pts, score = self._face_to_pixels(face, cw, ch, x0, y0)
                 if pts is not None:
-                    raw_faces.append({"pts": pts, "score": score})
+                    raw_faces.append({"pts": pts, "score": score, "metering_only": metering_only})
+
+        for window in self._windows(w, h):
+            detect_window(*window)
+        if not raw_faces and w >= h:
+            # Distant people on stage may occupy too few pixels in the general tiles.
+            for cy in (0.25, 0.46, 0.67):
+                for cx in (0.18, 0.39, 0.61, 0.82):
+                    detect_window(round((cx - 0.12) * w), round((cy - 0.16) * h),
+                                  round((cx + 0.12) * w), round((cy + 0.16) * h), metering_only=True)
 
         # Deduplicate by IoU, keeping the largest.
         def area(f):
@@ -275,11 +284,18 @@ class FaceAnalyzer:
                 "ocec_right": ocec_r,
                 "eye_w": int(eye_w),
                 "eye_h": int(eye_h),
+                "box": [float(np.clip(v, 0, 1)) for v in (lo[0]/w, lo[1]/h, hi[0]/w, hi[1]/h)],
             }
+            x1, y1 = max(0, int(lo[0])), max(0, int(lo[1]))
+            x2, y2 = min(w, int(hi[0])), min(h, int(hi[1]))
+            if x2 - x1 >= 32 and y2 - y1 >= 32:
+                region = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+                region = cv2.resize(region, (48, 48), interpolation=cv2.INTER_AREA)
+                face["detail"] = round(float(np.std(cv2.Laplacian(region, cv2.CV_32F))), 2)
             # Per-face eye state.
             state, reason = self._classify_eye_state(face, cfg)
-            face["eye_state"] = state
-            face["eye_reason"] = reason
+            face["eye_state"] = "UNASSESSED" if f["metering_only"] else state
+            face["eye_reason"] = "distant face used for metering only" if f["metering_only"] else reason
             faces.append(face)
             for e in (l_ear, r_ear):
                 if not np.isnan(e):

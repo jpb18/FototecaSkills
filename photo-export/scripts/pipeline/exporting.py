@@ -135,19 +135,42 @@ def compute_export_dir(parent: str, export_dir_override: str | None) -> str:
     return os.path.join(parent, C.EXPORT_DIRNAME)
 
 
+def listed_artifacts(records: list[dict], field: str, directory: str,
+                     extensions: tuple[str, ...]) -> list[str]:
+    """Validate successful render outputs before copying any of them."""
+    paths = []
+    for row in records:
+        path = row.get(field)
+        if not path and field == "emitted_xmp":
+            continue
+        if (not isinstance(path, str) or not is_within(path, directory)
+                or not is_within(os.path.realpath(path), os.path.realpath(directory))
+                or os.path.splitext(path)[1].lower() not in extensions
+                or not os.path.isfile(path)):
+            raise ValueError(f"invalid render artifact ({field}): {path!r}")
+        paths.append(os.path.abspath(path))
+    return _stable_sorted(set(paths))
+
+
 def export_rendered(rendered_dir: str, rendered_xmp_dir: str, render_summary_path: str | None,
                     render_report_path: str | None, export_dir: str, *,
                     parent: str, work_dir: str, overwrite: bool, emit_xmp: bool,
                     copy_summary: bool = True, copy_report: bool = True,
-                    source_parent_named_export_noop: bool = False) -> ExportResult:
+                    source_parent_named_export_noop: bool = False,
+                    render_records: list[dict] | None = None) -> ExportResult:
     """Copy finished rendered images + optional extras into export_dir. Honors no-op rules."""
     rendered_dir = os.path.abspath(rendered_dir)
     export_dir = os.path.abspath(export_dir)
 
     result = ExportResult(export_dir=export_dir, overwrite=overwrite)
 
-    images = rendered_images(rendered_dir)
-    emitted = emitted_xmp_files(rendered_xmp_dir) if emit_xmp else []
+    if render_records is None:
+        images = rendered_images(rendered_dir)
+        emitted = emitted_xmp_files(rendered_xmp_dir) if emit_xmp else []
+    else:
+        images = listed_artifacts(render_records, "output", rendered_dir, C.RENDERED_IMAGE_EXTS)
+        emitted = (listed_artifacts(render_records, "emitted_xmp", rendered_xmp_dir, (".xmp",))
+                   if emit_xmp else [])
 
     # ---- no-op rules -------------------------------------------------------
     # no-op if already inside Export; don't re-copy something already in export_dir;

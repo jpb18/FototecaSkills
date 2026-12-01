@@ -16,11 +16,35 @@ The original file is only ever read, never written.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
 import rawpy
+
+
+FOTOTECA_XMP_NS = "urn:fototeca:finishing:1.0"
+
+
+def clean_chroma(rgb: np.ndarray, amount: float) -> np.ndarray:
+    """Reduce small chroma variations at native resolution while preserving luminance."""
+    amount = float(np.clip(amount, 0.0, 1.0))
+    if not amount:
+        return rgb
+    lab = cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2LAB)
+    luminance = lab[:, :, 0]
+    smooth_luma = cv2.GaussianBlur(luminance, (0, 0), 1.3).astype(np.float32)
+    edge = cv2.morphologyEx(smooth_luma, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    weight = amount * np.clip(1.0 - edge / 24.0, 0.12, 1.0)
+    weight *= 0.6 + 0.4 * np.clip((180 - smooth_luma) / 135.0, 0.0, 1.0)
+    for channel in (1, 2):
+        samples = lab[:, :, channel].astype(np.float32)
+        filtered = cv2.GaussianBlur(samples, (0, 0), 0.85 + 2.0 * amount)
+        # Preserve distinctive colour boundaries even when luminance is similar.
+        blend = weight * np.clip((32 - abs(samples - filtered)) / 19, 0.0, 1.0)
+        lab[:, :, channel] = np.rint(samples + blend * (filtered - samples)).astype(np.uint8)
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
 
 
 def _open(path: str):
@@ -55,6 +79,11 @@ def decode_image(path: str, width: Optional[int] = None,
 
     Returns a uint8 HxWx3 sRGB image (gamma encoded, default sRGB curve).
     """
+    if Path(path).suffix.casefold() in {".jpg", ".jpeg"}:
+        image = cv2.imread(path, cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError(f"could not decode JPEG: {path}")
+        return _downscale(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), width, height)
     with _open(path) as raw:
         img = raw.postprocess(
             use_camera_wb=True,

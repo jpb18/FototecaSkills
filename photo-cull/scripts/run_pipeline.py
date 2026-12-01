@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 import time
+from pathlib import Path
 from typing import Dict, Any
 
 from pipeline import config as C
@@ -24,7 +24,9 @@ from pipeline import group as G
 from pipeline import grouping as GGRP
 from pipeline import perceptual as P
 from pipeline import report as RP
+from pipeline import editorial
 from pipeline.faces import FaceAnalyzer
+from pipeline.sources import captures, raw_proxy
 
 
 def _setup_paths(source: str, output: str | None) -> None:
@@ -43,12 +45,20 @@ def main() -> None:
     ap.add_argument("--no-faces", action="store_true", help="skip face/eye detection")
     ap.add_argument("--source", required=True, help="source photo directory")
     ap.add_argument("--output", default=None, help="output directory (default: <source>/out)")
+    ap.add_argument("--recursive", action="store_true", help="include photos in subfolders")
+    ap.add_argument("--exclude-dir", action="append", default=[], help="exclude a generated output directory")
     args = ap.parse_args()
 
-    source = args.source
+    root = Path(args.source).resolve()
+    if not root.is_dir():
+        ap.error(f"source folder not found: {root}")
+    source = str(root)
     _setup_paths(source, args.output)
-    jpgs = sorted(f for f in os.listdir(source) if f.lower().endswith(C.JPEG_EXT))
-    print(f"Found {len(jpgs)} JPEG photos in {source}")
+    excluded = {Path(p).resolve() for p in [C.OUTPUT_DIR, *args.exclude_dir]}
+    photos = list(captures(root, args.recursive, excluded))
+    if not photos:
+        ap.error(f"no JPG, JPEG or Sony ARW captures found in {source}")
+    print(f"Found {len(photos)} captures in {source}")
 
     # Face analyzer (created once, reused for all images).
     face_analyzer: FaceAnalyzer | None = None
@@ -71,21 +81,21 @@ def main() -> None:
     records: list[Dict[str, Any]] = []
     phashes: Dict[str, bytes] = {}
     dhashes: Dict[str, bytes] = {}
+    descriptions = {}
     t_start = time.time()
-    for i, fname in enumerate(jpgs):
-        src = os.path.join(source, fname)
-        arw = os.path.join(source, fname[:-len(C.JPEG_EXT)] + C.RAW_EXT)
+    for i, (file, raw, asset_id) in enumerate(photos):
+        fname = file.as_posix()
+        raw_only = raw == file
+        src = (raw_proxy(root / file, Path(C.OUTPUT_DIR) / "proxies" / f"{asset_id}.jpg", C.ANALYSIS_WIDTH)
+               if raw_only else str(root / file))
 
         # Pixel metrics.
-        m = M.compute_metrics(
-            src,
-            target_width=C.ANALYSIS_WIDTH,
-            period_min=C.BAND_PERIOD_MIN,
-            period_max=C.BAND_PERIOD_MAX,
-        )
+        bgr, gray = M.load_gray(src, target_width=C.ANALYSIS_WIDTH)
+        m = M.measure_gray(gray, C.BAND_PERIOD_MIN, C.BAND_PERIOD_MAX)
+        descriptions[fname] = editorial.describe(bgr, gray)
 
         # EXIF (JPEG primary, ARW fill-in).
-        exif = E.get_exif(src, arw_path=arw if os.path.exists(arw) else None)
+        exif = E.get_exif(src, arw_path=str(root / raw) if raw else None)
 
         # Face / eye analysis.
         if face_analyzer is not None:
@@ -107,7 +117,9 @@ def main() -> None:
 
         records.append({
             "file": fname,
-            "frame": G.frame_number(fname),
+            "source_file": (raw or file).as_posix(),
+            "asset_id": asset_id,
+            "frame": G.frame_number(file.name),
             "exif": exif,
             "metrics": m,
             "face": face,
@@ -121,7 +133,7 @@ def main() -> None:
         })
 
         if (i + 1) % 50 == 0:
-            print(f"  {i + 1}/{len(jpgs)} done ({time.time() - t_start:.1f}s)")
+            print(f"  {i + 1}/{len(photos)} done ({time.time() - t_start:.1f}s)")
 
     total_time = time.time() - t_start
     print(f"Analyzed {len(records)} photos in {total_time:.1f}s")
@@ -130,12 +142,12 @@ def main() -> None:
     filenames = [r["file"] for r in records]
     frame_numbers = {r["file"]: r["frame"] for r in records}
     quality = {r["file"]: r["score"] for r in records}
-    defective = {r["file"]: (r["technical_category"] == "REJECT") for r in records}
+    eligible = {r["file"] for r in records if r["technical_category"] in {"KEEP", "REVIEW"}}
 
     print("Grouping photos into sequences / near-duplicate clusters ...")
     groups = GGRP.group_photos(filenames, frame_numbers, phashes, dhashes, quality,
                                p_threshold=C.PHASH_DUP_THRESHOLD,
-                               d_threshold=C.DHASH_DUP_THRESHOLD)
+                               d_threshold=C.DHASH_DUP_THRESHOLD, eligible=eligible)
 
     # Finalize each photo's category (technical + duplicate/keeper).
     for r in records:
@@ -157,6 +169,8 @@ def main() -> None:
         r["category"] = fin["category"]
         r["reasons"] = fin["reasons"]
 
+    editorial.curate(records, descriptions)
+
     # Write report + JSON.
     print("Building report ...")
     RP.build_report(records)
@@ -168,8 +182,8 @@ def main() -> None:
         counts[r["category"]] = counts.get(r["category"], 0) + 1
     n_dup = sum(1 for r in records if r["is_duplicate"])
     n_keep = sum(1 for r in records if r["is_keeper"])
-    n_bursts = len(groups["groups"])
-    n_moments = sum(len(g["moments"]) for g in groups["groups"])
+    n_bursts = len({r["burst"] for r in records})
+    n_moments = len({tuple(r["cluster"]) for r in records})
     print(f"\nSummary: {counts['KEEP']} keep / {counts['REVIEW']} review / {counts['REJECT']} reject / {counts['INDETERMINATE']} indeterminate")
     print(f"  keepers: {n_keep}, duplicates: {n_dup}, moments: {n_moments} (in {n_bursts} sequences)")
     print(f"Report: {C.REPORT_PATH}")

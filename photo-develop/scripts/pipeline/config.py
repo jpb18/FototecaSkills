@@ -106,7 +106,7 @@ CONSISTENCY_SCENE_BUCKETS = 1  # (reserved)
 # --- Tone engine -----------------------------------------------------------------
 # Bumped whenever the decision maths changes: invalidates .state.json entries so
 # an incremental run recomputes instead of silently mixing two engines.
-ENGINE_VERSION = 12
+ENGINE_VERSION = 13
 
 # Resolution used for measurement and for the identity baseline render. Small on
 # purpose: tone percentiles are stable at 1024 px and a LightCraft identity render

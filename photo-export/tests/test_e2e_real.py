@@ -1,6 +1,6 @@
 ﻿"""Real-sibling end-to-end test (no network; no sibling modification; read-only source).
 
-Uses synthetic JPG + a REAL Sony .ARW copied read-only into a temp source.
+Uses a REAL Sony .ARW without a matching JPEG, copied into a temp source.
 Skips cleanly if rawpy or a real .ARW is unavailable. Sets HOME/USERPROFILE to a
 temp dir to prove no style-profile is written.
 """
@@ -44,7 +44,8 @@ def have_rawpy():
 
 def snapshot(root):
     out = {}
-    for dirpath, _d, files in os.walk(root):
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [dirname for dirname in dirs if dirname != "__pycache__"]
         for n in files:
             p = os.path.join(dirpath, n)
             out[os.path.normcase(os.path.abspath(p))] = sha256(p)
@@ -59,32 +60,24 @@ class TestRealEndToEnd(unittest.TestCase):
         if not arw_src:
             self.skipTest("no real .ARW available")
         siblings = SKILLS_ROOT
-        for s in ("photo-cull", "photo-develop", "photo-render"):
+        skill_names = ("photo-cull", "photo-develop", "photo-compose", "photo-render", "photo-export")
+        for s in skill_names:
             if not os.path.isfile(os.path.join(siblings, s, "scripts", "run_pipeline.py")):
                 self.skipTest(f"sibling {s} not found under {siblings}")
 
         tmp = tempfile.mkdtemp()
         old_env = dict(os.environ)
         try:
-            import rawpy
-            from PIL import Image
             source = os.path.join(tmp, "session"); os.makedirs(source)
             arw_dst = os.path.join(source, "sample.ARW")
             shutil.copyfile(arw_src, arw_dst)  # copy; original ARW untouched
-            # generate matching top-level .jpg for photo-cull (sharp enough for keeper+KEEP/REVIEW)
-            from PIL import ImageFilter
-            with rawpy.imread(arw_src) as raw:
-                rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=True, output_color=rawpy.ColorSpace.sRGB)
-            img = Image.fromarray(rgb, "RGB").filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=1))
-            img.save(os.path.join(source, "sample.jpg"), "JPEG", quality=100)
-
             home = os.path.join(tmp, "home"); os.makedirs(home)
             os.environ["OPENCODE_SKILLS_DIR"] = siblings
             os.environ["HOME"] = home; os.environ["USERPROFILE"] = home
             os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
             before_src = snapshot(source)
-            before_sib = snapshot(siblings)
+            before_sib = {s: snapshot(os.path.join(siblings, s)) for s in skill_names}
             work = os.path.join(tmp, "work")
 
             rc = cli.main(["--source", source, "--work-dir", work, "--no-faces", "--renderer", "builtin"])
@@ -115,12 +108,16 @@ class TestRealEndToEnd(unittest.TestCase):
             # scores.json keepers
             scores = json.load(open(os.path.join(work, "pre-cull-report", "scores.json"), encoding="utf-8"))
             self.assertTrue(any(r.get("is_keeper") is True for r in scores))
+            self.assertEqual(scores[0]["source_file"], "sample.ARW")
+            self.assertTrue(os.path.isfile(os.path.join(work, "pre-cull-report", "thumbs", "sample.jpg")))
 
             # render summary sRGB q92
             summary = json.load(open(os.path.join(work, "photo-render", "summary.json"), encoding="utf-8"))
             self.assertEqual(summary["color_space"], "sRGB")
             self.assertEqual(summary["jpeg_quality"], 92)
             self.assertTrue(summary["full_pipeline_claim"])
+            self.assertEqual(os.path.dirname(summary["images"][0]["xmp"]),
+                             os.path.join(work, "photo-compose", "xmp-merged"))
             self.assertIn("applied_fields", summary); self.assertIn("unsupported_fields", summary)
 
             # manifest schema
@@ -152,7 +149,7 @@ class TestRealEndToEnd(unittest.TestCase):
             # source bytes + source XMP unchanged; siblings unchanged
             for _k, _v in before_src.items():
                 self.assertEqual(snapshot(source).get(_k), _v, _k)
-            self.assertEqual(before_sib, snapshot(siblings))
+            self.assertEqual(before_sib, {s: snapshot(os.path.join(siblings, s)) for s in skill_names})
             # no adjacent source XMP written
             self.assertFalse(os.path.exists(os.path.join(source, "sample.xmp")))
 

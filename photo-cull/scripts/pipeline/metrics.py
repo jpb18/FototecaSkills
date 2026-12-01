@@ -103,14 +103,40 @@ def banding_score(gray: np.ndarray,
 
 
 def compute_metrics(path: str, target_width: int = 1600,
-                    period_min: float = 2.0, period_max: float = 100.0) -> Dict[str, float]:
+                    period_min: float = 2.0, period_max: float = 100.0) -> Dict[str, float | None]:
     """Compute all pixel metrics for a single image."""
     _img, gray = load_gray(path, target_width=target_width)
+    return measure_gray(gray, period_min, period_max)
+
+
+def edge_acutance(gray: np.ndarray) -> float | None:
+    """Compare fine and broad edges in the interior, away from border graphics."""
+    h, w = gray.shape
+    scale = min(1.0, 900 / w)
+    image = cv2.resize(gray, (round(w * scale), max(1, round(h * scale))),
+                       interpolation=cv2.INTER_AREA).astype(np.float32)
+    h, w = image.shape
+    image = image[int(h * .17):int(h * .70), int(w * .07):int(w * .93)]
+    if image.size < 900:
+        return None
+
+    def gradient(sigma):
+        soft = cv2.GaussianBlur(image, (0, 0), sigma)
+        return cv2.magnitude(cv2.Sobel(soft, cv2.CV_32F, 1, 0), cv2.Sobel(soft, cv2.CV_32F, 0, 1))
+
+    broad = gradient(2.6)
+    edges = broad >= max(10, np.percentile(broad, 94))
+    if np.count_nonzero(edges) < 40:
+        return None
+    return round(float(np.percentile(gradient(.55)[edges] / broad[edges], 80)), 3)
+
+
+def measure_gray(gray: np.ndarray, period_min: float, period_max: float) -> Dict[str, Any]:
+    light = exposure(gray)
     return {
         "sharpness": sharpness(gray),
         "motion": motion_ratio(gray),
-        "hl_clip": exposure(gray)["hl_clip"],
-        "sh_clip": exposure(gray)["sh_clip"],
-        "mean_lum": exposure(gray)["mean_lum"],
+        **light,
         "banding": banding_score(gray, period_min=period_min, period_max=period_max),
+        "edge_acutance": edge_acutance(gray),
     }

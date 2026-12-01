@@ -44,8 +44,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from pipeline import analyze, renderer, scene, style, tone  # noqa: E402
 from pipeline import config as C  # noqa: E402
-from pipeline.cull_input import select_photos  # noqa: E402
-from pipeline.raw import decode_image  # noqa: E402
+from pipeline.cull_input import automatic_keepers  # noqa: E402
+from pipeline.raw import FOTOTECA_XMP_NS, decode_image  # noqa: E402
 
 DEFAULT_PROFILE = {
     "schema_version": 2,
@@ -62,6 +62,7 @@ DEFAULT_PROFILE = {
 XMP_NS = {
     "x": "adobe:ns:meta/", "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
     "xmp": "http://ns.adobe.com/xap/1.0/", "crs": "http://ns.adobe.com/camera-raw-settings/1.0/",
+    "fototeca": FOTOTECA_XMP_NS,
 }
 for prefix, uri in XMP_NS.items():
     ET.register_namespace(prefix, uri)
@@ -98,9 +99,18 @@ def _iso(record) -> int:
 # --------------------------------------------------------------------------- #
 # The develop decision
 # --------------------------------------------------------------------------- #
+def _lift_target(rgb, amount):
+    """Lift dark and middle tones, with a continuous roll-off into the whites."""
+    return np.clip(rgb + amount * 4 * rgb * (1 - rgb) ** 2, 0, 1) if amount else rgb
+
+
 def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
                  fast: bool = False, wb_trim: bool = False):
     """Measure, render the identity baseline, and derive the sidecar settings."""
+    if raw.suffix.casefold() in {".jpg", ".jpeg"}:
+        decode_image(str(raw))
+        return {"ProcessVersion": "11.0", "WhiteBalance": "As Shot"}, {
+            "baseline": "camera JPEG", "reason": "camera-rendered input; preserve tone and colour"}
     proxy = decode_image(str(raw), width=C.ANALYSIS_WIDTH).astype(np.float32) / 255.0
     shape = proxy.shape[:2]
     reference = analyze.load_reference_rgb(str(raw), C.ANALYSIS_WIDTH)
@@ -113,7 +123,9 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
         str(raw), C.IDENTITY_WIDTH, None if fast else lightcraft, str(work_dir),
         wb_trim=wb, decoded=proxy, target_shape=shape)
 
-    target = reference if reference is not None else identity
+    exposure_anchor = record.get("exposure_anchor") or {}
+    lift = float(np.clip(exposure_anchor.get("lift", 0), 0, 0.36)) if reference is not None else 0.0
+    target = _lift_target(reference if reference is not None else identity, lift)
     base_lum = tone.luminance(identity)
     target_lum = tone.luminance(target)
 
@@ -128,6 +140,8 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
     sharpness = int(round(np.clip(35.0 + (0.012 - sigma) * 1200.0, *C.SHARPNESS_RANGE)))
     luminance_nr = int(np.clip(round((iso - 400) / 400.0), 0, C.LUMINANCE_NR_MAX))
     color_nr = int(np.clip(round(25.0 + (iso - 400) / 250.0), *C.COLOR_NR_RANGE))
+    cleanup = float(np.clip(0.39 + 0.15 * np.log2(max(iso, 400) / 400) + 2 * lift, 0.39, 0.94))
+    sharpness = min(sharpness, round(41 - 26 * cleanup))
 
     settings = {
         "Exposure2012": round(exposure, 2),
@@ -136,6 +150,7 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
         "Saturation": 0, "Vibrance": 0,
         "Sharpness": sharpness, "LuminanceSmoothing": luminance_nr,
         "ColorNoiseReduction": color_nr,
+        "ChromaCleanup": round(cleanup, 3),
         "WhiteBalance": "As Shot", "Temperature": 0, "Tint": 0,
         "ProcessVersion": "11.0",
         "ToneCurveName2012": "Custom",
@@ -170,7 +185,11 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
 
     rationale = {
         "baseline": baseline_method,
-        "target": "camera JPEG" if reference is not None else "identity render (no reference)",
+        "target": ("scene-normalized camera JPEG" if lift else "camera JPEG")
+                  if reference is not None else "identity render (no reference)",
+        "exposure_anchor": exposure_anchor if lift else None,
+        "target_lift": lift,
+        "chroma_cleanup": settings["ChromaCleanup"],
         "exposure_ev": settings["Exposure2012"],
         "curve_points": len(points),
         "curve_toe": round(toe, 4),
@@ -209,18 +228,19 @@ def _load_rgb(path, width):
     return img
 
 
-def measure_preview(preview_path, raw_path, width):
+def measure_preview(preview_path, raw_path, width, target_lift=0):
     """Compare the *rendered preview* to the target (the honest number)."""
     preview = _load_rgb(preview_path, width)
     reference = analyze.load_reference_rgb(str(raw_path), width)
     if preview is None or reference is None:
         return None
+    reference = _lift_target(reference, target_lift)
     if preview.shape[:2] != reference.shape[:2]:
         import cv2
         preview = cv2.resize(preview, (reference.shape[1], reference.shape[0]),
                              interpolation=cv2.INTER_AREA)
     return {
-        "reference": "camera JPEG" if os.path.isfile(
+        "reference": ("adjusted reference" if target_lift else "camera JPEG") if os.path.isfile(
             os.path.splitext(str(raw_path))[0] + ".JPG") else "embedded thumbnail",
         "tone": tone.histogram_match(reference, preview),
         "pixel_delta_e": tone.delta_e(
@@ -237,7 +257,7 @@ def _score(match: dict) -> float:
     return float(tone_stats.get("tone_error_mean", 1.0)) + abs(1.0 - float(tone_stats.get("chroma_ratio", 1.0)))
 
 
-def refine_settings(settings, preview_path, raw_path, width):
+def refine_settings(settings, preview_path, raw_path, width, target_lift=0):
     """Correct the one measured, systematic drift: chroma.
 
     A per-channel tone curve changes saturation differently in each renderer, so
@@ -250,6 +270,7 @@ def refine_settings(settings, preview_path, raw_path, width):
     reference = analyze.load_reference_rgb(str(raw_path), width)
     if preview is None or reference is None:
         return settings, None
+    reference = _lift_target(reference, target_lift)
     if preview.shape[:2] != reference.shape[:2]:
         import cv2
         preview = cv2.resize(preview, (reference.shape[1], reference.shape[0]),
@@ -292,6 +313,8 @@ def write_xmp(dest: Path, record, settings):
     for key in SCALAR_KEYS:
         if key in settings:
             desc.set(f"{{{XMP_NS['crs']}}}{key}", str(settings[key]))
+    if settings.get("ChromaCleanup"):
+        desc.set(f"{{{FOTOTECA_XMP_NS}}}ChromaCleanup", str(settings["ChromaCleanup"]))
     desc.set(f"{{{XMP_NS['crs']}}}ToneCurveName2012", str(settings.get("ToneCurveName2012", "Custom")))
     desc.set(f"{{{XMP_NS['xmp']}}}Label", "Select" if record.get("is_keeper") else "Review")
 
@@ -343,10 +366,11 @@ def main():
 
     source = args.source.resolve()
     cull = args.cull.resolve()
+    scores_path = cull if cull.is_file() else cull / "scores.json"
     out = (args.output or source / "photo-ai").resolve()
-    if not source.is_dir() or not (cull / "scores.json").is_file():
+    if not source.is_dir() or not scores_path.is_file():
         ap.error("source folder or cull scores.json not found")
-    all_records = read_json(cull / "scores.json")
+    all_records = read_json(scores_path)
     if not isinstance(all_records, list):
         ap.error("scores.json must be an array")
 
@@ -356,15 +380,13 @@ def main():
         ap.error("photo-ai/visual-review.json must be an array")
     visual_by_file = {str(v.get("file", "")).casefold(): v for v in visual_items if isinstance(v, dict)}
 
-    leaders = select_photos(all_records, strategy="keepers")
-    selected = [r for r in leaders if r.get("category") in {"KEEP", "REVIEW"}]
+    selected = automatic_keepers(all_records)
     selected_names = {str(r.get("file", "")).casefold() for r in selected}
     by_original = {str(r.get("file", "")).casefold(): r for r in all_records}
     for name, decision in visual_by_file.items():
         if decision.get("select") is True and name in by_original and name not in selected_names:
             selected.append(by_original[name])
             selected_names.add(name)
-    selected.sort(key=lambda r: (r.get("cluster") or [0, 0], -(r.get("score") or 0)))
     if args.sample:
         selected = selected[:max(0, args.sample)]
 
@@ -404,15 +426,18 @@ def main():
     # ---- pass 1: measure + plan -------------------------------------------
     plans = []
     for index, rec in enumerate(selected, 1):
-        stem = Path(str(rec.get("file", ""))).stem
-        raw = source / f"{stem}.ARW"
-        if not raw.is_file():
-            raw = source / f"{stem}.arw"
-        if not raw.is_file():
-            errors.append({"file": stem, "error": "matching ARW missing"})
+        file = Path(str(rec.get("file", "")))
+        stem = rec.get("asset_id") or file.stem
+        raw = (source / rec.get("source_file", file)).resolve()
+        if "source_file" not in rec and raw.suffix.casefold() in {".jpg", ".jpeg"}:
+            raw = next((p for ext in (".ARW", ".arw") if (p := raw.with_suffix(ext)).is_file()), raw)
+        if not raw.is_relative_to(source) or not raw.is_file():
+            errors.append({"file": stem, "error": "capture missing or outside source"})
             continue
         try:
             fp = digest(raw)
+            jpeg = source / file
+            jpeg_fp = digest(jpeg) if jpeg != raw and jpeg.is_file() else None
             decision = visual_by_file.get(str(rec.get("file", "")).casefold(), {})
             edit_record = dict(rec)
             if decision.get("category_override") in {"KEEP", "REVIEW", "REJECT", "INDETERMINATE"}:
@@ -420,7 +445,8 @@ def main():
             if decision.get("select") is True:
                 edit_record["is_keeper"] = True
             row_fp = hashlib.sha256(json.dumps(
-                {"record": rec, "visual_decision": decision},
+                {"record": rec, "visual_decision": decision, "jpeg_sha256": jpeg_fp,
+                 "renderer": renderer_id, "fast": args.fast, "wb_trim": args.wb_trim},
                 sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
             cached = completed.get(stem) or {}
             reusable = (
@@ -449,8 +475,13 @@ def main():
     if not args.no_scene_grouping and plans:
         groups = {}
         for item in plans:
-            groups.setdefault(scene.group_key(item["row"]), []).append(item)
+            scene_key = scene.group_key(item["row"])
+            metrics = item["row"].get("metrics") or {}
+            # Keep camera settings similarity from blending dissimilar light/exposure.
+            if scene_key[1] >= 0 and not item["rationale"].get("target_lift"):
+                groups.setdefault((*scene_key, int(metrics.get("mean_lum", 0) / 15)), []).append(item)
         for members in groups.values():
+            members = [m for m in members if m["raw"].suffix.casefold() not in {".jpg", ".jpeg"}]
             if len(members) < 2:
                 continue
             group_settings = scene.median_settings([m["raw_plan"] for m in members])
@@ -491,24 +522,25 @@ def main():
                 preview_match = None
                 refined = False
                 if not args.no_previews:
+                    target_lift = item["rationale"].get("target_lift", 0)
                     used, error = renderer.render_preview(str(item["raw"]), str(preview), settings,
                                                           C.PREVIEW_LONG_EDGE, lightcraft)
                     if error:
                         warnings.append({"file": stem,
                                          "warning": f"LightCraft preview failed; builtin fallback used: {error}"})
                     preview_renderer = used
-                    preview_match = measure_preview(preview, item["raw"], C.ANALYSIS_WIDTH)
+                    preview_match = measure_preview(preview, item["raw"], C.ANALYSIS_WIDTH, target_lift)
                     # one correction pass over the measured render (tone + chroma)
                     if (not args.no_refine) and lightcraft and preview_match:
                         error_max = (preview_match.get("tone") or {}).get("tone_error_max", 0.0)
                         ratio = (preview_match.get("tone") or {}).get("chroma_ratio", 1.0)
                         if error_max > C.REFINE_THRESHOLD or abs(1.0 - ratio) > 0.012:
                             candidate, _ = refine_settings(settings, preview, item["raw"],
-                                                           C.ANALYSIS_WIDTH)
+                                                           C.ANALYSIS_WIDTH, target_lift)
                             trial = str(preview) + ".refine.jpg"
                             used2, _err2 = renderer.render_preview(str(item["raw"]), trial, candidate,
                                                                    C.PREVIEW_LONG_EDGE, lightcraft)
-                            trial_match = measure_preview(trial, item["raw"], C.ANALYSIS_WIDTH) \
+                            trial_match = measure_preview(trial, item["raw"], C.ANALYSIS_WIDTH, target_lift) \
                                 if used2.startswith("lightcraft") else None
                             if trial_match is not None and _score(trial_match) < _score(preview_match):
                                 os.replace(trial, preview)
@@ -565,7 +597,7 @@ def _write_outputs(out, source, all_records, selected, plans, completed, visual_
         decision = visual_by_file.get(str(rec.get("file", "")).casefold())
         if decision:
             row["visual_decision"] = decision
-        stem = Path(str(rec.get("file", ""))).stem
+        stem = rec.get("asset_id") or Path(str(rec.get("file", ""))).stem
         item = plan_by_stem.get(stem.lower())
         if decision is None and item is not None:
             decision = item["decision"]
@@ -707,6 +739,8 @@ def make_report(out: Path, records, meta):
         noise = rationale.get("noise_sigma")
         sensor = rationale.get("sensor") or {}
         clip = sensor.get("clip_any")
+        anchor = rationale.get("exposure_anchor") or {}
+        anchor_note = f'<p>Referência de exposição {html.escape(str(anchor["file"]))}</p>' if anchor.get("file") else ""
         return (f'<article class="photo"><div class="compare">'
                 f'<figure><img loading="lazy" src="{original}" alt="JPEG original"><figcaption>Original câmera</figcaption></figure>'
                 f'<figure>{after}<figcaption>{html.escape(str(dev.get("method", "pré-visualização RAW")))}</figcaption></figure></div>'
@@ -714,10 +748,12 @@ def make_report(out: Path, records, meta):
                 f'<p>Score técnico: {r.get("score", "—")} · seleção do grupo: {"sim" if is_selected else "não"}</p>'
                 f'<p>{html.escape("; ".join(r.get("reasons") or ["Sem alertas do pré-cull"]))}</p>'
                 f'<p>{html.escape(str(decision.get("rationale", "")))}</p>'
+                f'{anchor_note}'
                 f'<p>Exposição {settings.get("Exposure2012", "—")} EV · curva {rationale.get("curve_points", 0)} pontos · '
                 f'vibrance {settings.get("Vibrance", 0)} · nitidez {settings.get("Sharpness", 0)}</p>'
                 f'<p>Fidelidade: {html.escape(str(fidelity))} · píxeis ΔE {de.get("mean", "—")} · '
-                f'ruído σ {noise if noise is not None else "—"} · clipping RAW {clip if clip is not None else "—"}</p>'
+                f'ruído σ {noise if noise is not None else "—"} · limpeza cromática {settings.get("ChromaCleanup", "—")} · '
+                f'clipping RAW {clip if clip is not None else "—"}</p>'
                 f'<small>Nitidez cull {metrics.get("sharpness", "—")} · luminância JPEG {metrics.get("mean_lum", "—")} · '
                 f'clipping JPEG {metrics.get("hl_clip", "—")} · avaliação artística automática: não realizada</small></article>')
 

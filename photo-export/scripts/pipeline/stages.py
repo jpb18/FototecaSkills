@@ -46,11 +46,19 @@ def _abs(p: str) -> str:
 # --------------------------------------------------------------------------- #
 # photo-cull
 # --------------------------------------------------------------------------- #
-def run_cull(python: str, source: str, out_dir: str, *, no_faces: bool) -> StageOutcome:
+def cull_command(python: str, source: str, out_dir: str, *, no_faces: bool,
+                 recursive: bool, export_dir: str) -> list[str]:
     script = sibling.sibling_script(C.PHOTO_CULL_DIR)
     cmd = [python, script, "--source", _abs(source), "--output", _abs(out_dir)]
     if no_faces:
         cmd.append("--no-faces")
+    if recursive:
+        cmd += ["--recursive", "--exclude-dir", export_dir]
+    return cmd
+
+
+def run_cull(python: str, source: str, out_dir: str, **options) -> StageOutcome:
+    cmd = cull_command(python, source, out_dir, **options)
     res = sibling.run_stage("cull", cmd)
     if res.returncode != 0:
         raise sibling.stage_failure(res, "photo-cull failed")
@@ -63,7 +71,7 @@ def run_cull(python: str, source: str, out_dir: str, *, no_faces: bool) -> Stage
 # --------------------------------------------------------------------------- #
 def run_develop(python: str, source: str, cull_dir: str, out_dir: str, *,
                 sample: int, no_previews: bool, profile_path: str,
-                lightcraft_cli: str | None = None) -> StageOutcome:
+                lightcraft_cli: str | None = None, builtin: bool = False) -> StageOutcome:
     script = sibling.sibling_script(C.PHOTO_DEVELOP_DIR)
     cmd = [python, script,
            "--source", _abs(source),
@@ -72,7 +80,9 @@ def run_develop(python: str, source: str, cull_dir: str, out_dir: str, *,
            # documented sibling flag; read-only neutral profile shipped with this
            # skill => no style learning + no style written. NOT --adjacent-sidecars.
            "--profile", _abs(profile_path)]
-    if lightcraft_cli:
+    if builtin:
+        cmd.append("--no-lightcraft")
+    elif lightcraft_cli:
         # same renderer for identity baseline and preview, so the sidecar curve
         # is calibrated to the renderer that produces the export
         cmd += ["--lightcraft-cli", _abs(lightcraft_cli)]
@@ -101,6 +111,27 @@ def run_develop(python: str, source: str, cull_dir: str, out_dir: str, *,
     return StageOutcome(stage="develop", status=status, returncode=res.returncode,
                         command=cmd, output_dir=_abs(out_dir), errors=errors, notes=notes)
 
+
+def compose_command(python: str, source: str, cull_dir: str, out_dir: str, xmp_dir: str,
+                    *, no_faces: bool, recursive: bool, sample: int) -> list[str]:
+    cmd = [python, sibling.sibling_script(C.PHOTO_COMPOSE_DIR), "compose",
+           "--source", source, "--cull", cull_dir, "--output", out_dir,
+           "--merged-develop", xmp_dir, "--automatic"]
+    if no_faces:
+        cmd.append("--no-faces")
+    if recursive:
+        cmd.append("--recursive")
+    if sample:
+        cmd += ["--sample", str(sample)]
+    return cmd
+
+
+def run_compose(cmd: list[str], out_dir: str) -> StageOutcome:
+    res = sibling.run_stage("compose", cmd)
+    if res.returncode:
+        raise sibling.stage_failure(res, "photo-compose failed")
+    return StageOutcome(stage="compose", status="completed", returncode=res.returncode,
+                        command=cmd, output_dir=out_dir)
 
 # --------------------------------------------------------------------------- #
 # photo-render
@@ -183,7 +214,8 @@ def load_scores(scores_path: str, stage: str = "cull") -> list:
 
 
 def keepers_from_scores(scores: list, stage: str = "cull") -> list:
-    keepers = [r for r in scores if isinstance(r, dict) and r.get("is_keeper") is True]
+    keepers = [r for r in scores if isinstance(r, dict) and r.get("is_keeper") is True
+               and r.get("category") in (None, "KEEP", "REVIEW")]
     if not keepers:
-        raise StageError(stage, "no keepers: no scores.json record has is_keeper==true")
+        raise StageError(stage, "no keepers: no eligible group leaders in scores.json")
     return keepers

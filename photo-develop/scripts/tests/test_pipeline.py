@@ -15,11 +15,13 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import numpy as np
+import cv2
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from pipeline import analyze, renderer, scene, style, tone  # noqa: E402
+from pipeline.raw import clean_chroma  # noqa: E402
 import run_pipeline  # noqa: E402
 
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -31,6 +33,25 @@ def _grey(level: float, shape=(64, 96)) -> np.ndarray:
 
 
 class ToneTests(unittest.TestCase):
+    def test_bounded_lift_preserves_black_and_white(self):
+        image = np.array([[[0.0, 0.1, 0.25], [0.75, 0.90, 1.0]]])
+        target = run_pipeline._lift_target(image, 0.28)
+        self.assertEqual(target[0, 0, 0], 0)
+        self.assertEqual(target[0, 1, 2], 1)
+        self.assertGreater(target[0, 0, 2] - 0.25, 4 * (target[0, 1, 1] - 0.9))
+
+    def test_colour_cleanup_reduces_chroma_grain_without_blurring_luma(self):
+        lab = np.full((96, 128, 3), 128, dtype=np.uint8)
+        lab[:, :64, 0] = 60
+        lab[:, 64:, 0] = 145
+        rng = np.random.default_rng(42)
+        lab[:, :, 1:] = 128 + rng.integers(-9, 10, lab[:, :, 1:].shape)
+        image = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+        before = cv2.cvtColor(image, cv2.COLOR_RGB2LAB).astype(float)
+        after = cv2.cvtColor(clean_chroma(image, 0.9), cv2.COLOR_RGB2LAB).astype(float)
+        self.assertLess(float(after[:, :58, 1:].std()), 0.45 * float(before[:, :58, 1:].std()))
+        self.assertLess(float(np.mean(abs(after[:, :, 0] - before[:, :, 0]))), 1.0)
+
     def test_curve_is_monotone_and_anchored(self):
         rng = np.random.default_rng(7)
         base = np.clip(rng.normal(0.10, 0.04, (256, 256)).astype(np.float32), 1e-4, 1)

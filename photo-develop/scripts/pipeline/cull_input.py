@@ -42,6 +42,18 @@ def _stem_to_name(name: str) -> str:
     return name.lower().rsplit(".", 1)[0]
 
 
+def automatic_keepers(scores: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep eligible group leaders, including legacy records without a category."""
+    selected = [r for r in scores if isinstance(r, dict) and r.get("is_keeper") is True
+                and r.get("category") in (None, "KEEP", "REVIEW")]
+    for row in selected:
+        asset = row.get("asset_id")
+        if asset is not None and (not isinstance(asset, str) or asset in {"", ".", ".."}
+                                  or any(char in asset for char in "/\\:")):
+            raise ValueError(f"invalid capture asset_id: {asset!r}")
+    return selected
+
+
 def select_photos(scores: List[Dict[str, Any]],
                   strategy: str = "keepers",
                   category: Optional[str] = None,

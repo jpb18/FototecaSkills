@@ -70,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     compose = sub.add_parser("compose", help="analyze keepers -> XMP + manifest + report")
     compose_args(compose)
+    compose.add_argument("--automatic", action="store_true", help="keep original framing when confidence is low")
 
     merge = sub.add_parser("merge", help="merge compose geometry + photo-develop XMP")
     merge.add_argument("--compose-xmp", required=True, help="photo-compose xmp dir (geometry)")
@@ -86,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--output", required=True, help="photo-compose output dir")
     srv.add_argument("--port", type=int, default=8765)
 
-    pipe = sub.add_parser("pipeline", help="chain cull->compose->develop->export")
+    pipe = sub.add_parser("pipeline", help="chain cull->develop->compose->export")
     pipe.add_argument("--source", required=True)
     pipe.add_argument("--work", required=True, help="work dir (not inside source)")
     pipe.add_argument("--no-faces", action="store_true")
@@ -144,6 +145,7 @@ def _compose_kwargs(args) -> dict:
         "force": getattr(args, "force", False),
         "emit_previews": not getattr(args, "no_previews", False),
         "merged_develop_dir": getattr(args, "merged_develop", None),
+        "automatic": getattr(args, "automatic", False),
     }
 
 
@@ -208,7 +210,8 @@ def main(argv=None) -> int:
                                renderer=args.renderer, lightcraft_cli=args.lightcraft_cli,
                                compose_kwargs=compose_kwargs, profile=args.profile,
                                export_dir=args.export_dir)
-            _print(res); return 0
+            _print(res)
+            return 2 if any(stage.get("returncode") == 2 for stage in res["stages"]) else 0
     except (FileNotFoundError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"photo-compose: error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

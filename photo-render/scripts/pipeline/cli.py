@@ -160,23 +160,22 @@ def collapse_pairs(paths: List[str], keep_pairs: bool) -> List[str]:
 def resolve_cull_source(record: Dict[str, Any], source_dir: str,
                         index: Dict[str, List[str]], recursive: bool) -> Optional[str]:
     """Find the actual image file for a cull record. Prefer RAW; stable."""
-    name = str(record.get("file", "")).strip()
+    name = str(record.get("source_file") or record.get("file", "")).strip()
     if not name:
         return None
     stem = os.path.splitext(os.path.basename(name))[0].casefold()
     # explicit relative path inside source
-    direct = os.path.join(source_dir, name)
+    direct = os.path.realpath(os.path.join(source_dir, name))
+    if os.path.commonpath([source_dir, direct]) != source_dir:
+        return None
+    if record.get("source_file"):
+        return direct if os.path.isfile(direct) else None
     cands: List[str] = []
     if stem in index:
-        cands.extend(index[stem])
+        cands.extend(p for p in index[stem] if os.path.dirname(p) == os.path.dirname(direct))
     if os.path.isfile(direct):
         cands.append(os.path.abspath(direct))
     # record may name the JPG while RAW shares stem (index has both)
-    if not cands:
-        # bounded fallback: same-stem search one level / recursive index already built
-        for key, vals in index.items():
-            if key == stem:
-                cands.extend(vals)
     if not cands:
         return None
     cands = _dedupe(cands)
@@ -189,10 +188,7 @@ def resolve_cull_source(record: Dict[str, Any], source_dir: str,
 # --------------------------------------------------------------------------- #
 def select_keepers(scores: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     cull = _cull_input()
-    sel = cull.select_photos(scores, strategy="keepers")
-    # stable input order preserved; do not re-rank. (photo-develop applies extra
-    # visual-review overrides; photo-render renders exactly the cull keepers.)
-    return list(sel)
+    return cull.automatic_keepers(scores)
 
 
 def load_cull(cull_arg: str) -> List[Dict[str, Any]]:
@@ -369,7 +365,7 @@ def run(args: argparse.Namespace) -> int:
                              "stem": os.path.splitext(os.path.basename(str(rec.get("file", ""))))[0],
                              "record": rec, "missing": True})
             else:
-                stem = os.path.splitext(os.path.basename(src))[0]
+                stem = rec.get("asset_id") or os.path.splitext(os.path.basename(src))[0]
                 work.append({"source": src, "stem": stem, "record": rec, "missing": False})
     else:
         paths = scan_sources(source, args.recursive, output)
@@ -427,7 +423,7 @@ def run(args: argparse.Namespace) -> int:
         else:
             xmp_path = xmp_apply.discover_xmp(
                 src, xmp_arg=args.xmp, source_dir=item["source_dir"],
-                output_dir=output, stem=stem)
+                output_dir=output, stem=item["stem"])
             if args.require_xmp and not xmp_path:
                 log = {
                     "source": src, "xmp": None, "output": os.path.abspath(output_path),

@@ -96,6 +96,7 @@ class Edits:
     orientation: Optional[int] = None
     already_applied: Optional[bool] = None
     has_settings: Optional[bool] = None
+    chroma_cleanup: float = 0.0
 
 
 @dataclass
@@ -296,6 +297,8 @@ def _is_pv2012(process_version: Optional[str]) -> bool:
 def _extract_edits(doc: XmpDoc) -> None:
     fmap = _field_map(doc)
     e = Edits()
+    cleanup = _to_float(_value(fmap, "fototeca:ChromaCleanup", default=0.0))
+    e.chroma_cleanup = cleanup if 0 < cleanup <= 1 else 0.0
 
     pv = _value(fmap, "crs:ProcessVersion")
     e.process_version = str(pv).strip() if pv not in (None, "") else None
@@ -429,6 +432,9 @@ def classify_for_backend(doc: XmpDoc, renderer: str) -> Tuple[List[str], List[st
         if qn not in supported:
             unsupported.append(qn)
             continue
+        if qn == "fototeca:ChromaCleanup" and not e.chroma_cleanup:
+            unsupported.append(qn)
+            continue
         if qn in ("crs:ToneCurveName2012", "crs:ToneCurveName") and _named_curve_without_points(e):
             # named standard curve (e.g. 'Medium Contrast') with no explicit
             # points is NOT synthesized -> honestly unsupported
@@ -479,6 +485,7 @@ def summarize_edits(doc: XmpDoc) -> Dict[str, Any]:
         "blacks": e.blacks,
         "saturation": e.saturation,
         "vibrance": e.vibrance,
+        "chroma_cleanup": e.chroma_cleanup,
         "tone_curve_name": e.tone_curve_name,
         "tone_curve_points": len(e.tone_curve) if e.tone_curve else 0,
         "tone_curve_red_points": len(e.tone_curve_red) if e.tone_curve_red else 0,

@@ -1,7 +1,7 @@
 """photo-export CLI + orchestration.
 
 Local CPU-only deterministic NON-DESTRUCTIVE. Chains exact sibling CLIs in
-order (photo-cull -> photo-develop -> photo-render) then COPIES finished
+order (photo-cull -> photo-develop -> photo-compose -> photo-render) then copies finished
 rendered images into <parent>/Export. No network; no sibling modification; no
 source/XMP mutation; no style learning; no retouching; no invented flags.
 """
@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 from . import config as C
@@ -26,7 +27,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="photo-export",
         description="Local CPU-only deterministic non-destructive export: "
-                    "photo-cull -> photo-develop -> photo-render -> copy rendered into <source>/Export.",
+                    "photo-cull -> photo-develop -> photo-compose -> photo-render -> export.",
     )
     ap.add_argument("--source", required=True, help="session folder (read-only); <parent>=os.path.abspath(<source>)")
     ap.add_argument("--work-dir", default=None,
@@ -47,6 +48,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="reuse existing XMP dir; default <work>/photo-ai/xmp")
     ap.add_argument("--no-cull", action="store_true", help="skip photo-cull; reuse existing cull artifacts")
     ap.add_argument("--no-develop", action="store_true", help="skip photo-develop; reuse existing photo-ai/xmp")
+    ap.add_argument("--no-compose", action="store_true", help="skip automatic composition")
     ap.add_argument("--no-render", action="store_true", help="skip photo-render; reuse existing <work>/photo-render")
     ap.add_argument("--allow-missing-xmp", action="store_true",
                     help="render keepers that have no XMP sidecar with default settings "
@@ -67,7 +69,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help=f"JPEG quality {C.MIN_JPEG_QUALITY}..{C.MAX_JPEG_QUALITY} (default {C.DEFAULT_JPEG_QUALITY})")
     ap.add_argument("--max-long-edge", type=int, default=None,
                     help="downscale long edge <= N px (default full resolution; never upscale)")
-    ap.add_argument("--recursive", action="store_true", help="photo-render: scan source recursively (bounded)")
+    ap.add_argument("--recursive", action="store_true", help="scan source subfolders throughout the pipeline")
     ap.add_argument("--keep-pairs", action="store_true", help="photo-render: render both halves of RAW+JPEG pairs")
     ap.add_argument("--emit-xmp", action="store_true", help="photo-render: emit verbatim XMP copies (also into Export)")
     ap.add_argument("--renderer", default=C.DEFAULT_RENDERER, choices=list(C.SUPPORTED_RENDERERS),
@@ -86,13 +88,6 @@ def _resolve_scores_path(cull: str) -> str:
     if os.path.isfile(cull):
         return cull
     return os.path.join(cull, C.SCORES_FILENAME)
-
-
-def _resolve_cull_dir(cull: str) -> str:
-    cull = os.path.abspath(cull)
-    if os.path.isfile(cull):
-        return os.path.dirname(cull)
-    return cull
 
 
 def _ensure_not_inside(child: str, parent: str, what: str) -> None:
@@ -153,13 +148,16 @@ def run(args: argparse.Namespace) -> int:
 
     cull_dir = None
     if args.cull:
-        cull_dir = _resolve_cull_dir(args.cull)
+        cull_path = os.path.abspath(args.cull)
+        cull_dir = os.path.dirname(cull_path) if os.path.basename(cull_path) == C.SCORES_FILENAME and os.path.isfile(cull_path) else cull_path
     elif skip_cull:
         cull_dir = work_pre_cull
     else:
         cull_dir = work_pre_cull
 
     xmp_dir = os.path.abspath(args.xmp) if args.xmp else os.path.join(work_photo_ai, C.XMP_DIRNAME)
+    compose_out = os.path.join(work_dir, "photo-compose")
+    do_compose = not (skip_develop or skip_render or args.no_compose or args.xmp)
 
     sample = int(args.sample) if args.sample and args.sample > 0 else None
     sample_mode = sample is not None
@@ -170,6 +168,8 @@ def run(args: argparse.Namespace) -> int:
         needed.append(C.PHOTO_CULL_DIR)
     if not skip_develop:
         needed.append(C.PHOTO_DEVELOP_DIR)
+    if do_compose:
+        needed.append(C.PHOTO_COMPOSE_DIR)
     if not skip_render:
         needed.append(C.PHOTO_RENDER_DIR)
     if not args.dry_run:
@@ -182,9 +182,8 @@ def run(args: argparse.Namespace) -> int:
     if args.dry_run:
         planned: list[dict] = []
         if not skip_cull:
-            cmd = [python, need(C.PHOTO_CULL_DIR), "--source", source, "--output", work_pre_cull]
-            if args.no_faces:
-                cmd.append("--no-faces")
+            cmd = stages.cull_command(python, source, work_pre_cull, no_faces=args.no_faces,
+                                      recursive=args.recursive, export_dir=export_dir)
             planned.append({"stage": "cull", "status": "planned", "command": sibling._format_cmd(cmd)})
         else:
             planned.append({"stage": "cull", "status": "reused", "cull_dir": cull_dir})
@@ -195,9 +194,18 @@ def run(args: argparse.Namespace) -> int:
                 cmd += ["--sample", str(sample)]
             if args.no_previews:
                 cmd.append("--no-previews")
+            if args.renderer == "builtin":
+                cmd.append("--no-lightcraft")
+            elif lightcraft_cli:
+                cmd += ["--lightcraft-cli", lightcraft_cli]
             planned.append({"stage": "develop", "status": "planned", "command": sibling._format_cmd(cmd)})
         else:
             planned.append({"stage": "develop", "status": "reused", "xmp_dir": xmp_dir})
+        if do_compose:
+            cmd = stages.compose_command(python, source, cull_dir, compose_out, xmp_dir,
+                                         no_faces=args.no_faces, recursive=args.recursive, sample=sample or 0)
+            planned.append({"stage": "compose", "status": "planned", "command": sibling._format_cmd(cmd)})
+            xmp_dir = os.path.join(compose_out, "xmp-merged")
         if not skip_render:
             cmd = [python, need(C.PHOTO_RENDER_DIR), "--source", source, "--cull", cull_dir,
                    "--xmp", xmp_dir, "--output", work_render, "--format", args.format,
@@ -212,6 +220,8 @@ def run(args: argparse.Namespace) -> int:
                 cmd.append("--keep-pairs")
             if args.emit_xmp:
                 cmd.append("--emit-xmp")
+            if not args.allow_missing_xmp:
+                cmd.append("--require-xmp")
             if lightcraft_cli:
                 cmd += ["--lightcraft-cli", lightcraft_cli]
             planned.append({"stage": "render", "status": "planned", "command": sibling._format_cmd(cmd)})
@@ -249,7 +259,8 @@ def run(args: argparse.Namespace) -> int:
             reused_artifacts=[_resolve_scores_path(cull_dir)])
     else:
         stage_outcomes["cull"] = stages.run_cull(
-            python, source, work_pre_cull, no_faces=bool(args.no_faces))
+            python, source, work_pre_cull, no_faces=args.no_faces,
+            recursive=args.recursive, export_dir=export_dir)
         cull_dir = work_pre_cull
 
     # read scores + keepers (clear errors: malformed / no-keepers)
@@ -269,7 +280,15 @@ def run(args: argparse.Namespace) -> int:
         stage_outcomes["develop"] = stages.run_develop(
             python, source, cull_dir, work_photo_ai,
             sample=sample or 0, no_previews=bool(args.no_previews), profile_path=profile_path,
-            lightcraft_cli=lightcraft_cli)
+            lightcraft_cli=lightcraft_cli, builtin=args.renderer == "builtin")
+        if stage_outcomes["develop"].errors and not args.xmp:
+            raise StageError("develop", f"development failed: {stage_outcomes['develop'].errors}")
+
+    if do_compose:
+        cmd = stages.compose_command(python, source, cull_dir, compose_out, xmp_dir,
+                                     no_faces=args.no_faces, recursive=args.recursive, sample=sample or 0)
+        stage_outcomes["compose"] = stages.run_compose(cmd, compose_out)
+        xmp_dir = os.path.join(compose_out, "xmp-merged")
 
     # 3) photo-render
     rendered_dir = os.path.join(work_render, C.RENDERED_DIRNAME)
@@ -296,10 +315,20 @@ def run(args: argparse.Namespace) -> int:
             # with default settings
             require_xmp=not args.allow_missing_xmp)
 
-    # read render summary (if present)
+    # The render manifest is authoritative even when reusing the work directory.
     render_summary = state.read_json(render_summary_path) or {}
-    if not isinstance(render_summary, dict):
-        render_summary = {}
+    if not isinstance(render_summary, dict) or not isinstance(render_summary.get("images"), list):
+        raise StageError("render", f"missing or invalid render manifest: {render_summary_path}")
+    if any(not isinstance(row, dict) for row in render_summary["images"]):
+        raise StageError("render", f"invalid render records in {render_summary_path}")
+    render_records = [row for row in render_summary["images"] if row.get("status") == "ok"]
+    if skip_render:
+        selected = keepers[:sample] if sample else keepers
+        wanted = {Path(row.get("source_file") or row["file"]).with_suffix("").as_posix().casefold()
+                  for row in selected}
+        render_records = [row for row in render_records
+                          if isinstance(row.get("source"), str) and exporting.is_within(row["source"], source)
+                          and Path(os.path.relpath(row["source"], source)).with_suffix("").as_posix().casefold() in wanted]
 
     # --- no silent drop: surface applied/unsupported -----------------------
     applied_fields = render_summary.get("applied_fields", {})
@@ -314,7 +343,8 @@ def run(args: argparse.Namespace) -> int:
 
     # --- counts -------------------------------------------------------------
     render_counts = render_summary.get("counts", {})
-    rendered_count = len(exporting.rendered_images(rendered_dir))
+    rendered_count = len(render_records)
+    expected_count = min(sample, len(keepers)) if sample else len(keepers)
 
     # 4) EXPORT -------------------------------------------------------------
     already_inside = exporting.named_ancestor(parent, C.EXPORT_DIRNAME)
@@ -326,6 +356,7 @@ def run(args: argparse.Namespace) -> int:
         export_dir=export_dir, parent=parent, work_dir=work_dir,
         overwrite=bool(args.overwrite_export), emit_xmp=bool(args.emit_xmp),
         source_parent_named_export_noop=already_inside and not args.export_dir,
+        render_records=render_records,
     )
     stage_outcomes["export"] = stages.StageOutcome(
         stage="export", status=("no_op" if er.no_op else "completed"),
@@ -341,16 +372,19 @@ def run(args: argparse.Namespace) -> int:
         and not any_stage_errors
         and not er.no_op
         and rendered_count > 0
+        and rendered_count == expected_count
     )
 
     if er.no_op:
         status = "no_op"
-    elif sample_mode:
-        status = "sample"
     elif any_stage_errors or render_status in ("partial", "error") or render_counts.get("error"):
         status = "partial"
     elif rendered_count == 0 and not er.no_op:
         status = "error"
+    elif rendered_count < expected_count:
+        status = "partial"
+    elif sample_mode:
+        status = "sample"
     else:
         status = "ok"
 
@@ -476,7 +510,7 @@ def run(args: argparse.Namespace) -> int:
         "manifest": manifest.get("manifest_path"),
     }, ensure_ascii=False, indent=2, sort_keys=True))
 
-    return 0 if not any_stage_errors else 2
+    return 2 if any_stage_errors or status in ("error", "partial") else 0
 
 
 # --------------------------------------------------------------------------- #

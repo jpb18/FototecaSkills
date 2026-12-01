@@ -22,7 +22,8 @@ def run_compose(source: str, cull_dir: str, output: str, *,
                 allow_aspect_change: bool = False, aspect_choices: Sequence[str] = ("keep",),
                 analysis_max_dim: int = 1200, workers: int = 4, resume: bool = True,
                 force: bool = False, emit_previews: bool = True,
-                merged_develop_dir: Optional[str] = None) -> Dict[str, Any]:
+                merged_develop_dir: Optional[str] = None,
+                automatic: bool = False) -> Dict[str, Any]:
     """Analyze keepers; write XMP + manifest + interactive report. Resume + cache."""
     source = os.path.abspath(source)
     output = os.path.abspath(output)
@@ -48,7 +49,7 @@ def run_compose(source: str, cull_dir: str, output: str, *,
               "min_output_dim": min_output_dim, "min_crop_area": min_crop_area,
               "min_keep": min_keep, "allow_aspect_change": allow_aspect_change,
               "aspect_choices": list(aspect_choices), "analysis_max_dim": analysis_max_dim,
-              "preserve_tilt": preserve_tilt, "no_faces": no_faces, "version": 1}
+              "preserve_tilt": preserve_tilt, "no_faces": no_faces, "version": 2}
     p_hash = params_hash(params)
     state = load_state(output)
     completed = state.setdefault("completed", {})
@@ -57,36 +58,44 @@ def run_compose(source: str, cull_dir: str, output: str, *,
     work_items = []
     for rec in keepers:
         src = resolve_source(rec, source, index, recursive)
-        stem = _stem(str(rec.get("file", "")))
+        stem = rec.get("asset_id") or _stem(str(rec.get("file", "")))
         work_items.append((rec, src, stem))
 
     def process(item):
         rec, src, stem = item
         if src is None:
             return {"stem": stem, "error": f"source not found for cull record '{rec.get('file')}'", "original_path": None}
-        src_sha = sha256_file(src)
-        sem = per_stem.get(stem) or per_stem.get(str(rec.get("file", ""))) or {}
-        item_params_hash = params_hash({"p": p_hash, "sem": sem})
-        prev = completed.get(stem)
-        if resume and not force and prev and prev.get("src_sha256") == src_sha \
-                and prev.get("params_hash") == item_params_hash and prev.get("record"):
-            cached = dict(prev["record"]); cached["cached"] = True
-            return {"record": cached, "artifacts": prev.get("artifacts", {}), "cached": True}
         try:
+            src_sha = sha256_file(src)
+            sem = per_stem.get(stem) or per_stem.get(str(rec.get("file", ""))) or {}
+            merged_base = None
+            if merged_develop_dir:
+                candidate = os.path.join(merged_develop_dir, stem + ".xmp")
+                if os.path.isfile(candidate):
+                    merged_base = candidate
+                elif automatic:
+                    raise FileNotFoundError(f"develop XMP missing: {candidate}")
+            item_params_hash = params_hash({"p": p_hash, "sem": sem, "automatic": automatic,
+                                           "faces": rec.get("face"),
+                                           "emit_previews": emit_previews,
+                                           "base": sha256_file(merged_base) if merged_base else None})
+            prev = completed.get(stem)
+            if resume and not force and prev and prev.get("src_sha256") == src_sha \
+                    and prev.get("params_hash") == item_params_hash and prev.get("record") \
+                    and all(os.path.isfile(path) for path in prev.get("artifacts", {}).values()):
+                cached = dict(prev["record"])
+                cached["cached"] = True
+                return {"record": cached, "artifacts": prev["artifacts"], "cached": True}
             res = analyze_photo(src, rec, semantic=sem, analysis_max_dim=analysis_max_dim,
                                 preserve_tilt=preserve_tilt, min_angle_deg=min_angle_deg,
                                 max_angle_deg=max_angle_deg, min_improvement=min_improvement,
                                 min_output_px=min_output_px, min_output_dim=min_output_dim,
                                 min_crop_area=min_crop_area, min_keep=min_keep,
                                 allow_aspect_change=allow_aspect_change, aspect_choices=aspect_choices,
-                                detect_faces_flag=not no_faces)
+                                detect_faces_flag=not no_faces, prefer_clean_edges=automatic)
             paths = {}
             if emit_previews:
-                merged_base = None
-                if merged_develop_dir:
-                    cand = os.path.join(merged_develop_dir, stem + ".xmp")
-                    merged_base = cand if os.path.isfile(cand) else None
-                paths = A.emit_for_record(output, res, merged_develop_xmp=merged_base)
+                paths = A.emit_for_record(output, res, merged_develop_xmp=merged_base, automatic=automatic)
             record = res["record"]; record["cached"] = False
             return {"record": record, "artifacts": paths, "cached": False,
                     "_state": {"src_sha256": src_sha, "params_hash": item_params_hash,

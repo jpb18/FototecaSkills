@@ -6,6 +6,7 @@ it chains the sibling skills in order by invoking their exact documented CLIs:
 
     photo-cull    -> <WORK>/pre-cull-report   (scores.json + metadata.json + thumbs)
     photo-develop -> <WORK>/photo-ai          (+ <WORK>/photo-ai/xmp/<stem>.xmp)
+    photo-compose -> <WORK>/photo-compose    (geometry merged with develop XMP)
     photo-render  -> <WORK>/photo-render      (rendered/ + summary.json + report.html)
 
 then COPIES the finished rendered images into <parent>/Export (originals
@@ -22,6 +23,7 @@ TOOL_NAME = "photo-export"
 # OPENCODE_SKILLS_DIR to the skills root). Never modified.
 PHOTO_CULL_DIR = "photo-cull"
 PHOTO_DEVELOP_DIR = "photo-develop"
+PHOTO_COMPOSE_DIR = "photo-compose"
 PHOTO_RENDER_DIR = "photo-render"
 
 # Sibling script relative location.

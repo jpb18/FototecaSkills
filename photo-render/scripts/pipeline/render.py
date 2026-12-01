@@ -521,7 +521,6 @@ def render_one(source: str, xmp_path: Optional[str], output_path: str,
                     with Image.open(tmp_png) as _im:
                         _im.load()
                         _rgb = _im.convert("RGB").copy()
-                    save_output(_rgb, out_abs, fmt, jpeg_quality, max_long_edge)
                 finally:
                     try:
                         if os.path.isfile(tmp_png):
@@ -529,18 +528,21 @@ def render_one(source: str, xmp_path: Optional[str], output_path: str,
                     except OSError:
                         pass
                 renderer_used = f"lightcraft-cli ({lightcraft_cli})"
+                img = _rgb
             except Exception as exc:
                 # honest fallback (same policy as photo-develop)
                 log["notes"].append(f"lightcraft-cli failed; builtin fallback: {exc}")
                 img = render_builtin(source_abs, doc.edits)
-                save_output(img, out_abs, fmt, jpeg_quality, max_long_edge)
                 renderer_used = "builtin (lightcraft-cli fallback)"
                 applied, unsupported = xmp_apply.classify_for_backend(doc, C.RENDERER_BUILTIN)
         else:
             img = render_builtin(source_abs, doc.edits)
-            save_output(img, out_abs, fmt, jpeg_quality, max_long_edge)
             renderer_used = "builtin (photo-render deterministic subset)"
             applied, unsupported = xmp_apply.classify_for_backend(doc, C.RENDERER_BUILTIN)
+        if doc.edits.chroma_cleanup:
+            img = Image.fromarray(_photo_develop_raw().clean_chroma(
+                np.asarray(img.convert("RGB")), doc.edits.chroma_cleanup))
+        save_output(img, out_abs, fmt, jpeg_quality, max_long_edge)
     except Exception as exc:  # clear error, keep batch going
         log["status"] = "error"
         log["error"] = f"{type(exc).__name__}: {exc}"
