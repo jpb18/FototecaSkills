@@ -8,7 +8,7 @@ python photo-export/scripts/run_pipeline.py --source "C:\path\to\session" --recu
 
 The pipeline handles JPEG and Sony ARW, with or without a matching camera JPEG. It keeps the original framing for uncertain crops and copies only successful renders from the current run. Use a new `--export-dir` to deliver a revised set alongside previous deliveries.
 
-Automatic editing compares close frames even when the light changes, uses better-lit comparable frames to guide tonal corrections, and reduces colour noise before export. Composition can trim a clearly defined graphic at the top edge when the subjects have room, with a conservative fallback to the original framing.
+Automatic editing syncs each lighting setup the way a photographer would (one white balance and one brightness per light), compares close frames even when the light changes, uses better-lit comparable frames to guide tonal corrections, and reduces colour noise before export. Composition can trim a clearly defined graphic at the top edge when the subjects have room, with a conservative fallback to the original framing.
 
 | # | Skill | What it does |
 |---|-------|--------------|

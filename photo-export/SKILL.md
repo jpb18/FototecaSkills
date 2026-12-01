@@ -27,4 +27,4 @@ Usa o JSON final do comando. Abre o caminho indicado por `manifest`, porque o fi
 | Saída diferente de `0` ou `status: partial/error` | Identifica a etapa que falhou pelo erro ou pelo resumo. Indica quantos ficheiros foram entregues, se houver. |
 | `status: ok` e `full_pipeline_claim: false` | Explica o que foi feito a partir de `stages`. O manifesto indica as etapas reutilizadas ou omitidas. |
 
-Para amostras isoladas, reutilização de resultados, configuração do destino ou recuperação de erros, lê [references/operacoes.md](references/operacoes.md).
+Para amostras isoladas, reutilização de resultados, configuração do destino ou recuperação de erros, lê [references/operacoes.md](references/operacoes.md). Para os critérios de edição de um profissional e a consistência entre fotografias, lê [references/fluxo-profissional.md](references/fluxo-profissional.md).

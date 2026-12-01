@@ -14,8 +14,11 @@ How a frame is developed
 4. Write that curve, plus exposure, chroma, sharpening and noise reduction, into
    an Adobe XMP sidecar, and render the preview from the same sidecar with the
    same renderer - so the preview shows exactly what the export will show.
-5. Group frames by lighting moment and nudge each curve 30% towards the group
-   median, so a burst does not flicker.
+5. Sync each lighting setup like a photographer would: one absolute white
+   balance per setup (the median of the renderer's as-shot values, decided
+   before step 2 so the baseline already carries it), one rendered brightness
+   for one light (exposure synced through the capture EV), the same colour
+   intensity, and curves pulled 60% towards the setup median.
 
 Everything is deterministic, local and read-only on the source. No GPU, no
 network, no learned style at runtime.
@@ -42,7 +45,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from pipeline import analyze, renderer, scene, style, tone  # noqa: E402
+from pipeline import analyze, renderer, scene, session, style, tone  # noqa: E402
 from pipeline import config as C  # noqa: E402
 from pipeline.cull_input import automatic_keepers  # noqa: E402
 from pipeline.raw import FOTOTECA_XMP_NS, decode_image  # noqa: E402
@@ -104,8 +107,34 @@ def _lift_target(rgb, amount):
     return np.clip(rgb + amount * 4 * rgb * (1 - rgb) ** 2, 0, 1) if amount else rgb
 
 
+def resolve_white_balance(measured, scene_wb):
+    """Absolute Custom WB from the scene value plus the optional neutral trim.
+
+    ``measured`` is analyze's trim (a small Kelvin/Tint *delta*). A delta is only
+    meaningful on top of a known absolute value, so without a scene value the
+    frame stays As Shot and the trim is reported as not applied.
+    """
+    measured = dict(measured or {})
+    if not scene_wb:
+        if measured.get("Temperature") or measured.get("Tint"):
+            measured["reason"] = (str(measured.get("reason", "")) +
+                                  "; not applied: as-shot value unknown").lstrip("; ")
+        measured.update({"mode": "as-shot", "Temperature": 0, "Tint": 0})
+        return measured
+    temp = int(scene_wb["Temperature"]) + int(measured.get("Temperature") or 0)
+    tint = int(scene_wb["Tint"]) + int(measured.get("Tint") or 0)
+    out = {"mode": "scene", "Temperature": temp, "Tint": tint,
+           "scene_temperature": int(scene_wb["Temperature"]), "scene_tint": int(scene_wb["Tint"]),
+           "as_shot": scene_wb.get("as_shot"), "scene_size": scene_wb.get("size"),
+           "reason": "median as-shot white balance of the lighting setup"}
+    if measured.get("Temperature") or measured.get("Tint"):
+        out["trim"] = {"Temperature": measured.get("Temperature"), "Tint": measured.get("Tint"),
+                       "reason": measured.get("reason")}
+    return out
+
+
 def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
-                 fast: bool = False, wb_trim: bool = False):
+                 fast: bool = False, wb_trim: bool = False, scene_wb=None):
     """Measure, render the identity baseline, and derive the sidecar settings."""
     if raw.suffix.casefold() in {".jpg", ".jpeg"}:
         decode_image(str(raw))
@@ -117,7 +146,7 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
     if reference is not None and reference.shape[:2] != shape:
         reference = analyze.resize_to(reference, shape)
     info = analyze.analyze_frame(str(raw), proxy, reference, wb_trim=wb_trim)
-    wb = info["white_balance"]
+    wb = resolve_white_balance(info["white_balance"], scene_wb)
 
     identity, baseline_method = renderer.identity_baseline(
         str(raw), C.IDENTITY_WIDTH, None if fast else lightcraft, str(work_dir),
@@ -156,7 +185,7 @@ def develop_plan(raw: Path, record, profile, lightcraft, work_dir: Path,
         "ToneCurveName2012": "Custom",
         "ToneCurvePV2012": points,
     }
-    if isinstance(wb, dict) and (wb.get("Temperature") or wb.get("Tint")):
+    if wb.get("mode") == "scene" and int(wb.get("Temperature") or 0) > 0:
         settings["WhiteBalance"] = "Custom"
         settings["Temperature"] = int(wb["Temperature"])
         settings["Tint"] = int(wb["Tint"])
@@ -285,6 +314,16 @@ def refine_settings(settings, preview_path, raw_path, width, target_lift=0):
     return updated, None
 
 
+def _stem_and_raw(source: Path, rec):
+    """Asset id and the capture to develop (the ARW beside a camera JPEG)."""
+    file = Path(str(rec.get("file", "")))
+    stem = rec.get("asset_id") or file.stem
+    raw = (source / rec.get("source_file", file)).resolve()
+    if "source_file" not in rec and raw.suffix.casefold() in {".jpg", ".jpeg"}:
+        raw = next((p for ext in (".ARW", ".arw") if (p := raw.with_suffix(ext)).is_file()), raw)
+    return stem, raw
+
+
 def _clamp(settings):
     settings["Exposure2012"] = max(-2.0, min(2.0, float(settings["Exposure2012"])))
     for key in ("Highlights2012", "Shadows2012", "Whites2012", "Blacks2012", "Contrast2012"):
@@ -356,8 +395,12 @@ def main():
                     help="never call LightCraft (builtin renderer for identity and preview)")
     ap.add_argument("--no-scene-grouping", action="store_true",
                     help="do not blend each frame towards its lighting-moment median")
+    ap.add_argument("--no-scene-wb", action="store_true",
+                    help="keep each frame's as-shot white balance instead of one white balance "
+                         "per lighting setup")
     ap.add_argument("--wb-trim", action="store_true",
-                    help="allow a small Temperature/Tint trim from confident neutral patches "
+                    help="allow a small Temperature/Tint trim from confident neutral patches, "
+                         "on top of the lighting-setup white balance "
                          "(off by default: warm stage light is usually intentional)")
     ap.add_argument("--no-refine", action="store_true",
                     help="skip the correction pass that re-renders when the measured preview "
@@ -423,14 +466,38 @@ def main():
     adjacent_written, adjacent_preserved = [], []
     start = time.time()
 
+    # ---- pass 0: one white balance per lighting setup ---------------------
+    scene_wb_by_stem = {}
+    if lightcraft and not args.no_scene_wb and not args.fast:
+        candidates = []
+        for rec in selected:
+            stem, raw = _stem_and_raw(source, rec)
+            if raw.is_relative_to(source) and raw.is_file() and raw.suffix.casefold() not in {".jpg", ".jpeg"}:
+                candidates.append({"stem": stem, "row": rec, "raw": raw})
+        as_shot_cache = state.setdefault("as_shot_wb", {})
+        for cand in candidates:
+            st = cand["raw"].stat()
+            key = f"{cand['raw']}|{st.st_size}|{st.st_mtime_ns}"
+            if not as_shot_cache.get(key):
+                as_shot_cache[key] = session.lightcraft_as_shot(lightcraft, str(cand["raw"]))
+            cand["as_shot"] = as_shot_cache[key]
+        for index, members in enumerate(session.build_scenes(candidates), 1):
+            wb = session.scene_white_balance([m.get("as_shot") for m in members])
+            if not wb:
+                continue
+            temps = [m["as_shot"]["Temperature"] for m in members if m.get("as_shot")]
+            wb.update({"scene": index, "size": len(members),
+                       "as_shot": {"min": int(min(temps)), "max": int(max(temps))}})
+            for m in members:
+                scene_wb_by_stem[m["stem"]] = wb
+        print(f"[white balance] {len(scene_wb_by_stem)} frames synced in "
+              f"{len({w['scene'] for w in scene_wb_by_stem.values()})} lighting setups", flush=True)
+
     # ---- pass 1: measure + plan -------------------------------------------
     plans = []
     for index, rec in enumerate(selected, 1):
         file = Path(str(rec.get("file", "")))
-        stem = rec.get("asset_id") or file.stem
-        raw = (source / rec.get("source_file", file)).resolve()
-        if "source_file" not in rec and raw.suffix.casefold() in {".jpg", ".jpeg"}:
-            raw = next((p for ext in (".ARW", ".arw") if (p := raw.with_suffix(ext)).is_file()), raw)
+        stem, raw = _stem_and_raw(source, rec)
         if not raw.is_relative_to(source) or not raw.is_file():
             errors.append({"file": stem, "error": "capture missing or outside source"})
             continue
@@ -446,7 +513,8 @@ def main():
                 edit_record["is_keeper"] = True
             row_fp = hashlib.sha256(json.dumps(
                 {"record": rec, "visual_decision": decision, "jpeg_sha256": jpeg_fp,
-                 "renderer": renderer_id, "fast": args.fast, "wb_trim": args.wb_trim},
+                 "renderer": renderer_id, "fast": args.fast, "wb_trim": args.wb_trim,
+                 "scene_wb": scene_wb_by_stem.get(stem)},
                 sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
             cached = completed.get(stem) or {}
             reusable = (
@@ -462,7 +530,8 @@ def main():
                 plan, rationale = cached["plan_raw"], cached.get("rationale") or {}
             else:
                 plan, rationale = develop_plan(raw, edit_record, profile, lightcraft, work_dir,
-                                               args.fast, args.wb_trim)
+                                               args.fast, args.wb_trim,
+                                               scene_wb_by_stem.get(stem))
             plans.append({"stem": stem, "raw": raw, "record": edit_record, "row": rec,
                           "decision": decision, "row_fp": row_fp, "file_fp": fp,
                           "raw_plan": plan, "plan": plan, "rationale": rationale})
@@ -471,28 +540,36 @@ def main():
         if index % 10 == 0 or index == len(selected):
             print(f"[plan {index}/{len(selected)}] {stem}", flush=True)
 
-    # ---- pass 2: scene consistency ----------------------------------------
+    # ---- pass 2: sync each lighting setup ---------------------------------
     if not args.no_scene_grouping and plans:
-        groups = {}
-        for item in plans:
-            scene_key = scene.group_key(item["row"])
-            metrics = item["row"].get("metrics") or {}
-            # Keep camera settings similarity from blending dissimilar light/exposure.
-            if scene_key[1] >= 0 and not item["rationale"].get("target_lift"):
-                groups.setdefault((*scene_key, int(metrics.get("mean_lum", 0) / 15)), []).append(item)
-        for members in groups.values():
-            members = [m for m in members if m["raw"].suffix.casefold() not in {".jpg", ".jpeg"}]
+        raw_items = [m for m in plans if m["raw"].suffix.casefold() not in {".jpg", ".jpeg"}]
+        for index, members in enumerate(session.build_scenes(raw_items), 1):
             if len(members) < 2:
                 continue
             group_settings = scene.median_settings([m["raw_plan"] for m in members])
+            group_curve = ({"ToneCurvePV2012": group_settings["ToneCurvePV2012"]}
+                           if group_settings.get("ToneCurvePV2012") else {})
             for item in members:
-                item["plan"] = scene.blend_into_frame(item["raw_plan"], group_settings,
+                item["plan"] = scene.blend_into_frame(item["raw_plan"], group_curve,
                                                       C.SCENE_GROUP_WEIGHT)
+                # one colour intensity per setup, like a synced edit
+                for key in ("Vibrance", "Saturation"):
+                    if key in group_settings:
+                        item["plan"][key] = int(round(group_settings[key]))
+            synced = session.sync_exposure(members, C.SCENE_EXPOSURE_SYNC)
+            for item in members:
+                before = item["plan"].get("Exposure2012")
+                if item["stem"] in synced:
+                    item["plan"]["Exposure2012"] = synced[item["stem"]]
                 _clamp(item["plan"])
                 item["scene_group"] = {
+                    "scene": index,
                     "size": len(members),
-                    "key": list(scene.group_key(item["row"])),
-                    "weight": C.SCENE_GROUP_WEIGHT,
+                    "curve_weight": C.SCENE_GROUP_WEIGHT,
+                    "exposure_sync": C.SCENE_EXPOSURE_SYNC if item["stem"] in synced else 0.0,
+                    "exposure_before_sync": before,
+                    "capture_ev": round(session.capture_ev(item["row"]) or 0.0, 3),
+                    "white_balance": (item["rationale"].get("white_balance") or {}).get("mode"),
                 }
     for item in plans:
         item.setdefault("scene_group", None)
@@ -531,7 +608,9 @@ def main():
                     preview_renderer = used
                     preview_match = measure_preview(preview, item["raw"], C.ANALYSIS_WIDTH, target_lift)
                     # one correction pass over the measured render (tone + chroma)
-                    if (not args.no_refine) and lightcraft and preview_match:
+                    # A synced frame keeps the setup's colour; refining it towards its
+                    # own camera JPEG would reintroduce the frame-to-frame drift.
+                    if (not args.no_refine) and lightcraft and preview_match and not item["scene_group"]:
                         error_max = (preview_match.get("tone") or {}).get("tone_error_max", 0.0)
                         ratio = (preview_match.get("tone") or {}).get("chroma_ratio", 1.0)
                         if error_max > C.REFINE_THRESHOLD or abs(1.0 - ratio) > 0.012:
@@ -667,7 +746,8 @@ def _write_outputs(out, source, all_records, selected, plans, completed, visual_
         "skipped_unchanged": len(selected) - processed_now,
         "completed_outputs": len(completed),
         "engine": {"version": C.ENGINE_VERSION, "tone": "percentile residual curve",
-                   "curve_strength": C.CURVE_STRENGTH, "scene_group_weight": C.SCENE_GROUP_WEIGHT},
+                   "curve_strength": C.CURVE_STRENGTH, "scene_group_weight": C.SCENE_GROUP_WEIGHT,
+                      "scene_exposure_sync": C.SCENE_EXPOSURE_SYNC},
         "fidelity": {
             "primary_metric": "OKLab tone distribution (percentile L) and chroma ratio, "
                               "measured on the rendered preview vs the target; geometry-free",
