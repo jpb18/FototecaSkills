@@ -3,14 +3,12 @@
 ## 1. Where it sits
 
 ```
-photo-cull  ──►  photo-compose  ──►  photo-develop  ──►  photo-export
- (keep/reject)    (orientation,        (tone, colour)      (render + copy
-                   straighten,                              to Export)
-                   crop, aspect)
+cull → develop → compose → render → export
 ```
 
-photo-compose needs only `scores.json` from cull, and produces XMP that
-photo-develop/photo-render understand.
+`photo-export` runs the full sequence. Standalone `compose` needs only
+`scores.json` from culling. Pass `--merged-develop` to combine its geometry
+with existing tone and colour adjustments.
 
 ## 2. Manual flow
 
@@ -19,9 +17,9 @@ $S   = "C:\Photos\Example Session"
 $PC  = "$env:USERPROFILE\.config\opencode\skills\photo-compose\scripts\run_pipeline.py"
 $py  = "python"
 
-# cull (skip if pre-cull-report exists)
+# cull (reuse the report only if it is from the same session)
 & $py "$env:USERPROFILE\.config\opencode\skills\photo-cull\scripts\run_pipeline.py" `
-  --source $S --output "$S\pre-cull-report" --no-faces
+  --source $S --output "$S\pre-cull-report" --recursive
 
 # compose
 & $py $PC compose --source $S --cull "$S\pre-cull-report" --output "$S\photo-compose" `
@@ -92,11 +90,15 @@ computed.
 Merged XMP keeps every tonal field verbatim and only replaces the geometry
 keys (`HasCrop`, `Crop*`, `CropAngle`, `Orientation`).
 
-## 6. One-shot chain
+## 6. Full delivery with custom composition options
+
+Use the `photo-export` default command for a normal end-to-end run. Use the
+composition wrapper below when the request needs options such as
+`--preserve-tilt` or custom aspect ratios.
 
 ```powershell
-& $py $PC pipeline --source $S --work "$S\..\session-work" --sample 5 `
-  --min-improvement 0.01 --workers 4
+& $py $PC pipeline --source $S --work "$S\..\session-work" `
+  --preserve-tilt --recursive
 ```
 
 Stages run as sibling CLIs; `pipeline-summary.json` records each command, exit
