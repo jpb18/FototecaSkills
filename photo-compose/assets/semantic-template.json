@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "instructions": "Fill per_stem with semantic judgments. box is [left, top, right, bottom] normalized in the oriented frame (same as previews/*_before.jpg). Semantics never set geometry numbers.",
+  "per_stem": {
+    "DSC00001": {
+      "scene": "portrait",
+      "intentional_tilt": false,
+      "symmetry": false,
+      "focal_elements": [
+        {
+          "id": "subject",
+          "type": "person_face",
+          "subtype": "",
+          "box": [0.33, 0.15, 0.50, 0.40],
+          "score": 0.95,
+          "gaze": [0.95, -0.05],
+          "moving": false,
+          "protect": true,
+          "note": "subject looks right; keep space on the right"
+        }
+      ],
+      "protected_regions": [[0.28, 0.10, 0.58, 0.98]],
+      "confidence": 0.85,
+      "needs_manual_review": false,
+      "notes": ""
+    }
+  }
+}

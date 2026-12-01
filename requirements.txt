@@ -1,0 +1,9 @@
+# Runtime dependencies for the Fototeca photo skills.
+# Versions are unpinned on purpose: any recent release of each works.
+numpy
+opencv-python
+Pillow
+rawpy
+exifread
+mediapipe
+onnxruntime

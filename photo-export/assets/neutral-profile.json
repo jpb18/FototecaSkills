@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "description": "photo-export shipped read-only NEUTRAL profile. Zero learned adjustments; never written; no style learning. Passed to photo-develop as its documented --profile to prevent photo-develop auto-creating a style-profile.json. photo-render does not read any style profile.",
+  "learned_adjustments": {
+    "Exposure2012": 0.0,
+    "Highlights2012": 0.0,
+    "Shadows2012": 0.0,
+    "Contrast2012": 0.0,
+    "Vibrance": 0.0,
+    "Saturation": 0.0,
+    "Sharpness": 0.0,
+    "LuminanceSmoothing": 0.0,
+    "ColorNoiseReduction": 0.0
+  },
+  "feedback_counts": {"keep": 0, "reject": 0, "approved_edits": 0},
+  "preferences": {"white_balance": "as-shot", "look": "natural", "crop": "no automatic crop"},
+  "processed_feedback_ids": []
+}

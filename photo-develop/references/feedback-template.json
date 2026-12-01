@@ -1,0 +1,23 @@
+[
+  {
+    "id": "optional-stable-id",
+    "file": "DSC00000.ARW",
+    "selection": "keep",
+    "reason": "Photographer's brief note about the choice",
+    "suggested_settings": {
+      "Exposure2012": 0.2,
+      "Highlights2012": -10,
+      "Shadows2012": 8
+    },
+    "approved_settings": {
+      "Exposure2012": 0.1,
+      "Highlights2012": -20,
+      "Shadows2012": 12
+    },
+    "preferences": {
+      "white_balance": "as-shot",
+      "look": "natural",
+      "crop": "no automatic crop"
+    }
+  }
+]

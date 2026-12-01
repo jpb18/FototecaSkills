@@ -1,0 +1,324 @@
+"""Per-photo composition analysis + orchestration. Reuses cull; renders via photo-render.
+
+Produces, per keeper photo, a structured manifest record + non-destructive XMP +
+before/after/overlay previews. Originals are only read. Resume + cache via state.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+from PIL import Image
+
+from . import focal as F
+from . import geometry as G
+from . import horizon as H
+from . import orientation as O
+from . import proposals as P
+from . import saliency as S
+from . import scoring as SC
+from . import siblings
+from . import state as ST
+from . import xmp_merge as X
+
+COMPOSITION_HEURISTICS_NOTE = (
+    "Rules of thirds, balance, symmetry, leading lines, natural framing, gaze/"
+    "movement space, negative space, context retention and resolution are "
+    "HEURISTICS, not mandates. An already well-composed photograph is left "
+    "unchanged. Faces/people are not assumed to be the focal element."
+)
+
+HONESTY = (
+    "Local CPU-only; deterministic geometry; no network; no source/XMP mutation; "
+    "originals read-only; outputs written only under the output directory; "
+    "non-destructive + reversible (manifest records original + all params); "
+    "no photo-develop tonal edits duplicated; no Adobe pixel-parity claim; "
+    "no pose model bundled (body/limb + movement via semantic layer; no fabrication)."
+)
+
+
+def _load_pr_cli():
+    """Reuse photo-render cli helpers (resolve_cull_source, build_index, ...)."""
+    path = os.path.join(siblings.PHOTO_RENDER_SCRIPTS, "pipeline", "cli.py")
+    pkg = siblings.photo_render_pkg()
+    spec = importlib.util.spec_from_file_location("photo_render_pipeline.cli", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["photo_render_pipeline.cli"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def resolve_source(record: Dict[str, Any], source_dir: str, index: Dict[str, List[str]],
+                   recursive: bool) -> Optional[str]:
+    cli = _load_pr_cli()
+    return cli.resolve_cull_source(record, source_dir, index, recursive)
+
+
+def build_source_index(source_dir: str, recursive: bool, output_dir: Optional[str]) -> Dict[str, List[str]]:
+    cli = _load_pr_cli()
+    return cli.build_index(source_dir, recursive, output_dir)
+
+
+def select_keepers(scores: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Reuse photo-develop `select_photos` keepers; fallback `is_keeper==true`."""
+    try:
+        ci = siblings.photo_develop_cull_input()
+        sel = ci.select_photos(scores, strategy="keepers")
+        if sel:
+            return list(sel)
+    except Exception:
+        pass
+    return [r for r in scores if isinstance(r, dict) and r.get("is_keeper") is True]
+
+
+def load_cull(cull_arg: str) -> List[Dict[str, Any]]:
+    cull_arg = os.path.abspath(cull_arg)
+    scores_path = cull_arg if os.path.isfile(cull_arg) else os.path.join(cull_arg, "scores.json")
+    if not os.path.isfile(scores_path):
+        raise FileNotFoundError(f"cull scores.json not found: {scores_path}")
+    import json
+    with open(scores_path, encoding="utf-8-sig") as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError(f"malformed scores.json (not a list): {scores_path}")
+    return data
+
+
+# --------------------------------------------------------------------------- #
+def _scene_hint(faces: Sequence[F.FocalElement], sal: S.SaliencyResult, semantic: dict) -> str:
+    if semantic.get("scene"):
+        return str(semantic["scene"])
+    nf = len(faces)
+    if nf >= 2:
+        return "group"
+    if nf == 1:
+        return "portrait"
+    if sal.salient_area_fraction < 0.12 and sal.negative_space > 0.5:
+        return "landscape_or_minimal"
+    return "object_or_scene"
+
+
+def _partial_cropped(focal: Sequence[F.FocalElement], crop: G.Crop = G.FULL_CROP) -> List[str]:
+    """Protected focal elements not fully inside `crop` (would be sliced)."""
+    out = []
+    for f in focal:
+        if not getattr(f, "protect", True):
+            continue
+        if not G.region_inside(f.box, crop):
+            out.append(f.id)
+    return out
+
+
+def analyze_photo(source_path: str, cull_record: Dict[str, Any], *,
+                  semantic: Optional[dict] = None,
+                  analysis_max_dim: int = 1200,
+                  preserve_tilt: bool = False,
+                  min_angle_deg: float = 0.4,
+                  max_angle_deg: float = 12.0,
+                  min_improvement: float = 0.02,
+                  min_output_px: int = 800,
+                  min_output_dim: int = 600,
+                  min_crop_area: float = 0.30,
+                  min_keep: float = 0.55,
+                  allow_aspect_change: bool = False,
+                  aspect_choices: Sequence[str] = ("keep",),
+                  detect_faces_flag: bool = True,
+                  source_orientation_override=None,
+                  full_oriented_max_dim: int = 0) -> Dict[str, Any]:
+    """Full deterministic analysis + candidate selection for one photo. No I/O writes."""
+    semantic = semantic or {}
+    # oriented full-res analysis image (orientation EXIF-corrected); reuse photo-render decode
+    oriented, orientation, original_size = O.load_oriented(
+        source_path, orientation_override=source_orientation_override or semantic.get("orientation"),
+        max_dim=full_oriented_max_dim)
+    W, Hh = oriented.size
+    orig_w, orig_h = original_size
+
+    # analysis copy (downscaled)
+    analysis = oriented.copy()
+    if max(analysis.size) > analysis_max_dim:
+        sc = analysis_max_dim / max(analysis.size)
+        analysis = analysis.resize((max(1, round(analysis.size[0] * sc)),
+                                    max(1, round(analysis.size[1] * sc))), Image.Resampling.LANCZOS)
+    rgb = np.asarray(analysis.convert("RGB"))
+
+    geo_refs = H.analyze(rgb)
+    sal = S.analyze(rgb)
+
+    focal: List[F.FocalElement] = []
+    if detect_faces_flag:
+        try:
+            focal.extend(F.detect_faces(np.asarray(analysis.convert("RGB"))))
+        except Exception:
+            pass
+    focal.extend(F.from_saliency(sal))
+    # reuse photo-cull face signal (not recomputed)
+    cull_face = F.cull_face_signal(cull_record)
+
+    # merge semantic focal elements (multimodal layer); deterministic coords still from code
+    sem_focal = semantic.get("focal_elements") or []
+    for i, fe in enumerate(sem_focal):
+        box = fe.get("box")
+        if not (isinstance(box, (list, tuple)) and len(box) == 4):
+            continue
+        focal.append(F.FocalElement(
+            id=str(fe.get("id", f"sem_{i}")), type=str(fe.get("type", "object")),
+            subtype=str(fe.get("subtype", "")), box=tuple(float(v) for v in box),
+            score=float(fe.get("score", 0.7)), source="semantic",
+            gaze=tuple(fe["gaze"]) if isinstance(fe.get("gaze"), (list, tuple)) and len(fe["gaze"]) == 2 else None,
+            moving=fe.get("moving"), protect=bool(fe.get("protect", True)),
+            note=str(fe.get("note", ""))))
+
+    protected = semantic.get("protected_regions") or []
+    protected_boxes = [tuple(float(v) for v in b) for b in protected if isinstance(b, (list, tuple)) and len(b) == 4]
+
+    horizon_tilt = geo_refs.horizon_tilt_deg
+    preserve_tilt_eff = preserve_tilt or bool(semantic.get("intentional_tilt"))
+
+    cands = P.generate_candidates(
+        oriented, focal, sal, geo_refs, width=W, height=Hh, horizon_tilt_deg=horizon_tilt,
+        preserve_tilt=preserve_tilt_eff, min_angle_deg=min_angle_deg, max_angle_deg=max_angle_deg,
+        min_keep=min_keep, aspect_choices=aspect_choices, allow_aspect_change=allow_aspect_change,
+        min_output_px=min_output_px, protected=protected_boxes, semantic=semantic)
+
+    cands = P.evaluate_candidates(
+        oriented, cands, focal, width=W, height=Hh, orientation=orientation,
+        min_output_px=min_output_px, preserve_symmetry=bool(semantic.get("symmetry")),
+        intentional_tilt=preserve_tilt_eff, min_crop_area=min_crop_area,
+        min_output_dim=min_output_dim, analysis_max_dim=analysis_max_dim)
+
+    best, improvement = P.select_best(cands, min_improvement=min_improvement)
+    original = next(c for c in cands if c.id == "original")
+
+    geom = G.manifest_geometry(orig_w, orig_h, orientation, best.angle_deg, best.crop)
+    before_score = original.score.total if original.score else 0.0
+    after_score = best.score.total if best.score else before_score
+
+    # confidence + review
+    partial = _partial_cropped(focal, best.crop)
+    tilt_uncertain = horizon_tilt is not None and 0.4 <= abs(horizon_tilt) < min_angle_deg
+    confidence = _confidence(geo_refs, sal, focal, improvement, semantic, best)
+    needs_review = bool(
+        semantic.get("needs_manual_review")
+        or confidence < 0.45
+        or partial
+        or tilt_uncertain
+        or (best.id != "original" and improvement < 2 * min_improvement)
+        or min(geom["output_resolution"].values()) < min_output_dim
+    )
+    rationale = _rationale(best, improvement, horizon_tilt, sal, focal, partial, semantic)
+
+    render_after = G.apply_straighten_crop_pil(analysis, best.angle_deg, best.crop)
+    render_orig = analysis
+    black_fill = 0.0
+    if abs(best.angle_deg) >= 0.4:
+        baseline_black = P._black_border_fraction(np.asarray(render_orig.convert("RGB")))
+        black_fill = max(0.0, P._black_border_fraction(np.asarray(render_after.convert("RGB"))) - baseline_black)
+        if black_fill > 0.02:
+            needs_review = True
+
+    record = {
+        "id": _stem(source_path),
+        "stem": _stem(source_path),
+        "original_path": os.path.abspath(source_path),
+        "cull_file": cull_record.get("file"),
+        "cull_category": cull_record.get("category"),
+        "cull_score": cull_record.get("score"),
+        "orientation": {
+            "code": orientation, "name": O.describe(orientation),
+            "applied": "EXIF/CRS before straighten+crop",
+            "source_size": {"width": orig_w, "height": orig_h},
+            "oriented_size": {"width": W, "height": Hh},
+        },
+        "scene": _scene_hint(focal, sal, semantic),
+        "geometry_references": {
+            "horizon_tilt_deg": horizon_tilt,
+            "horizon_confidence": geo_refs.horizon_confidence,
+            "vertical_tilt_deg": geo_refs.vertical_tilt_deg,
+            "vertical_confidence": geo_refs.vertical_confidence,
+            "perspective_skew_deg": geo_refs.perspective_skew_deg,
+            "symmetry_vertical": geo_refs.symmetry_vertical,
+            "symmetry_horizontal": geo_refs.symmetry_horizontal,
+            "n_horizontal_lines": geo_refs.n_horizontal,
+            "n_vertical_lines": geo_refs.n_vertical,
+        },
+        "saliency": {
+            "center_of_mass": list(sal.center_of_mass),
+            "negative_space": sal.negative_space,
+            "salient_area_fraction": sal.salient_area_fraction,
+            "edge_clutter_border": sal.edge_clutter_border,
+            "focal_region_count": len(sal.focal_regions),
+        },
+        "focal_elements": [f.to_dict() for f in focal],
+        "cull_face_signal": cull_face,
+        "rotation_deg": geom["rotation_deg"],
+        "crop_angle_deg": geom["crop_angle_deg"],
+        "crop_normalized": geom["crop_normalized"],
+        "coordinate_system": geom["coordinate_system"],
+        "transform_order": geom["transform_order"],
+        "aspect_ratio": geom["aspect_ratio"],
+        "output_orientation": geom["output_orientation"],
+        "output_resolution": geom["output_resolution"],
+        "source_oriented_resolution": geom["source_oriented_resolution"],
+        "crop_area_fraction": geom["crop_area_fraction"],
+        "before_score": round(before_score, 4),
+        "after_score": round(after_score, 4),
+        "score_before": original.score.to_dict() if original.score else None,
+        "score_after": best.score.to_dict() if best.score else None,
+        "improvement": improvement,
+        "confidence": round(confidence, 4),
+        "rationale": rationale,
+        "alternatives": [c.to_dict(orig_w, orig_h, orientation) for c in cands],
+        "selected_candidate": best.id,
+        "changed": best.id != "original",
+        "black_rotation_fill": round(float(black_fill), 4),
+        "needs_manual_review": needs_review,
+        "partial_cropped_elements": partial,
+        "semantic": semantic,
+        "composition_heuristics_note": COMPOSITION_HEURISTICS_NOTE,
+        "non_destructive": True,
+        "reversible": True,
+    }
+    return {
+        "record": record, "oriented": oriented, "analysis": analysis,
+        "render_after": render_after, "render_orig": render_orig,
+        "best": best, "orientation": orientation,
+        "original_size": original_size, "oriented_size": (W, Hh),
+        "horizon_tilt": horizon_tilt, "geo_refs": geo_refs,
+    }
+
+
+def _confidence(geo, sal, focal, improvement, semantic, best) -> float:
+    horizon = geo.horizon_confidence if geo.n_horizontal else 0.4
+    focal_strength = max([f.score for f in focal], default=0.3)
+    sal_quality = 0.3 + 0.7 * min(1.0, sal.salient_area_fraction * 3.0)
+    base = 0.35 * horizon + 0.35 * focal_strength + 0.3 * sal_quality
+    if best.id == "original":
+        base = 0.55 + 0.45 * base   # leaving unchanged is itself confident
+    if semantic.get("confidence") is not None:
+        base = 0.5 * base + 0.5 * float(semantic["confidence"])
+    return max(0.0, min(1.0, base))
+
+
+def _rationale(best, improvement, horizon_tilt, sal, focal, partial, semantic) -> str:
+    if best.id == "original":
+        return ("Kept original: no candidate improved composition clearly "
+                f"(best improvement {improvement:+.3f}); photograph already acceptable. "
+                + (f"Horizon tilt {horizon_tilt}° left as-is." if horizon_tilt else ""))
+    parts = [f"Selected '{best.id}' (improvement {improvement:+.3f})."]
+    if abs(best.angle_deg) >= 0.4:
+        parts.append(f"Straighten {best.angle_deg:+.2f}°" + (f" (measured tilt {horizon_tilt}°)" if horizon_tilt is not None else "") + ".")
+    if best.kind.endswith("crop") or "crop" in best.kind:
+        cn = best.crop
+        parts.append(f"Crop L{cn[0]:.3f} T{cn[1]:.3f} R{cn[2]:.3f} B{cn[3]:.3f}"
+                     f" keeping {best.crop_area_fraction:.0%}.")
+    if partial:
+        parts.append(f"Note: edge-touching protected elements {partial} (review).")
+    return " ".join(parts)
+
+
+def _stem(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0]
